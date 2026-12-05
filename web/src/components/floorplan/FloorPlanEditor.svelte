@@ -109,7 +109,7 @@
   let newLevelOrdinal = $state(1);
   let newLevelName = $state('2nd Floor');
   let newLevelElevation = $state(2.7);
-  let newLevelPrefix = $state('House_2nd');
+  let newLevelPrefix = $state('House.2nd');
 
   // Viewport (in meters)
   let svgEl: SVGSVGElement | undefined = $state();
@@ -250,7 +250,7 @@
     newLevelName = bld ? `${bld.name} — ${titleLbl}` : titleLbl;
     newLevelElevation = roundM(ord * 2.7, 0.1);
     const bSlug = bld ? slugifySegment(bld.name) : 'Outdoor';
-    newLevelPrefix = `${bSlug}_${floorSlugSuffix(ord)}`;
+    newLevelPrefix = `${bSlug}.${floorSlugSuffix(ord)}`;
   }
 
   function openAddLevel() {
@@ -922,7 +922,7 @@
       ordinal: 0,
       elevation_m: 0,
       ceiling_height_m: 2.4,
-      path_prefix: [slugifySegment(`${name}_1st`)],
+      path_prefix: [slugifySegment(name), floorSlugSuffix(0)],
     };
     const perimeter: Wall[] = [
       { id: uid('w'), level_id: lId, a: [0, 0], b: [w, 0], thickness_m: 0.24, kind: 'exterior', openings: [] },
