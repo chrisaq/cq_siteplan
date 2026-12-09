@@ -4,17 +4,17 @@
     Building, Fixture, FixtureKind, Level, Opening, Point2D, SitePlan, Wall, Zone, ZoneKind,
   } from '../../siteplan/schema.ts';
   import {
-    effectiveLevelFootprint, FLOOR_OPTIONS, floorLabel, floorSlugSuffix, resolveZonePaths, slugifySegment, validateSitePlan,
+    effectiveLevelFootprint, FIXTURE_GROUPS, FLOOR_OPTIONS, floorLabel, floorSlugSuffix, getFixturePreset, resolveZonePaths, slugifySegment, validateSitePlan,
   } from '../../siteplan/schema.ts';
   import {
     buildingBounds, distanceM, formatLengthM, localToSite, polygonAreaM2, polygonCentroid,
     projectPointOnWall, resizeWallToLength, roundM, siteToLocal, snapPoint,
   } from '../../siteplan/geometry.ts';
   import {
-    decomposeWall, polygonPointsAttr, wallColor, ZONE_STYLES,
+    decomposeWall, polygonPointsAttr, renderFixtureSvg, renderLevelGeometrySvg, wallColor, ZONE_STYLES,
   } from '../../siteplan/svg.ts';
 
-  type Tool = 'select' | 'wall' | 'door' | 'window' | 'passage' | 'zone_rect' | 'zone_poly' | 'fixture' | 'calibrate';
+  type Tool = 'select' | 'wall' | 'door' | 'window' | 'passage' | 'zone_rect' | 'zone_poly' | 'fixture' | 'measure' | 'calibrate';
   type Selection =
     | { type: 'wall'; id: string }
     | { type: 'zone'; id: string }
@@ -27,20 +27,19 @@
     'living', 'bedroom', 'kitchen', 'bath', 'utility', 'office', 'garage', 'hallway', 'storage',
     'furniture', 'rack', 'lawn', 'garden', 'patio', 'driveway', 'deck', 'outdoor', 'custom',
   ];
-  const FIXTURE_KINDS: FixtureKind[] = [
-    'stairs', 'rack', 'panel', 'table', 'desk', 'shelf', 'cabinet', 'bed', 'counter', 'tree',
-  ];
   const SWINGS: Opening['swing'][] = ['in-left', 'in-right', 'out-left', 'out-right', 'sliding', 'none'];
 
   let {
     initialPlan,
     initialLevelId = null,
+    currentRevision = null,
     onSave,
     onDeletePlan,
     onCancel,
   }: {
     initialPlan: SitePlan;
     initialLevelId?: string | null;
+    currentRevision?: number | null;
     onSave: (plan: SitePlan) => Promise<void>;
     onDeletePlan?: () => void;
     onCancel: () => void;
@@ -66,11 +65,20 @@
   let dirty = $state(false);
   let saving = $state(false);
   let saveError = $state('');
+  let savedFlash = $state(false);
+  let savedFlashTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Editor layer visibility toggles
+  let showZones = $state(true);
+  let showFixtures = $state(true);
+  let showDimensions = $state(true);
+  let showOnionSkin = $state(false);
 
   // Drawing transient state
   let wallStart = $state<Point2D | null>(null);
   let rectStart = $state<Point2D | null>(null);
   let polyPoints = $state<Point2D[]>([]);
+  let measurePoints = $state<Point2D[]>([]);
   let cursorM = $state<Point2D | null>(null);
   let hoveredWallId = $state<string | null>(null);
   let hoveredOpeningPos = $state<{ wallId: string; offsetM: number; pt: Point2D } | null>(null);
@@ -114,11 +122,19 @@
   // Viewport (in meters)
   let svgEl: SVGSVGElement | undefined = $state();
   let view = $state({ x: -2, y: -2, w: 18, h: 13 });
+  let canvasSize = $state({ w: 0, h: 0 });
+  const RULER_PX = 24;
 
   const activeLevel = $derived(draft.levels.find(l => l.id === activeLevelId) ?? draft.levels[0]);
   const activeBuilding = $derived(
     activeLevel?.building_id ? draft.buildings.find(b => b.id === activeLevel.building_id) ?? null : null,
   );
+  const belowLevel = $derived.by(() => {
+    if (!activeLevel?.building_id) return null;
+    return draft.levels
+      .filter(l => l.building_id === activeLevel.building_id && l.ordinal < activeLevel.ordinal)
+      .sort((a, b) => b.ordinal - a.ordinal)[0] ?? null;
+  });
   const levelWalls = $derived(draft.walls.filter(w => w.level_id === activeLevelId));
   const levelZones = $derived(draft.zones.filter(z => z.level_id === activeLevelId));
   const levelFixtures = $derived(draft.fixtures.filter(f => f.level_id === activeLevelId));
@@ -158,24 +174,79 @@
     return existing ? `This building already has a ${floorLabel(Number(newLevelOrdinal))} ("${existing.name}").` : '';
   });
 
-  // Live X/Y metric ruler ticks pinned to the top and left edges of the viewport
+  // Projection between SVG world meters and CSS canvas pixels (matches SVG preserveAspectRatio="xMidYMid meet")
+  const canvasProjection = $derived.by(() => {
+    const cw = canvasSize.w;
+    const ch = canvasSize.h;
+    if (cw <= 0 || ch <= 0) {
+      return {
+        ready: false,
+        metersPerPx: 0.02,
+        pxPerMeter: 50,
+        padX: 0,
+        padY: 0,
+        visMinX: view.x,
+        visMaxX: view.x + view.w,
+        visMinY: view.y,
+        visMaxY: view.y + view.h,
+      };
+    }
+    const metersPerPx = Math.max(view.w / cw, view.h / ch);
+    const pxPerMeter = 1 / metersPerPx;
+    const padX = (cw - view.w * pxPerMeter) / 2;
+    const padY = (ch - view.h * pxPerMeter) / 2;
+    return {
+      ready: true,
+      metersPerPx,
+      pxPerMeter,
+      padX,
+      padY,
+      visMinX: view.x - padX * metersPerPx,
+      visMaxX: view.x + (cw - padX) * metersPerPx,
+      visMinY: view.y - padY * metersPerPx,
+      visMaxY: view.y + (ch - padY) * metersPerPx,
+    };
+  });
+
+  function worldToCanvasPx(wx: number, wy: number): Point2D {
+    const p = canvasProjection;
+    return [
+      p.padX + (wx - view.x) * p.pxPerMeter,
+      p.padY + (wy - view.y) * p.pxPerMeter,
+    ];
+  }
+
+  // Live X/Y metric ruler ticks & cursor badges in crisp screen-pixel space
   const rulerGuide = $derived.by(() => {
-    const step = view.w <= 8 ? 0.5 : view.w <= 22 ? 1 : view.w <= 48 ? 2 : 5;
-    const bar = Math.max(0.28, view.w * 0.024);
-    const font = bar * 0.44;
-    const startX = Math.floor(view.x / step) * step;
-    const endX = Math.ceil((view.x + view.w) / step) * step;
-    const xTicks: number[] = [];
-    for (let x = startX; x <= endX + 1e-6; x += step) {
-      xTicks.push(Number(x.toFixed(2)));
+    const p = canvasProjection;
+    const candidates = [0.05, 0.1, 0.2, 0.25, 0.5, 1, 2, 5, 10, 20, 50];
+    const step = candidates.find(s => s * p.pxPerMeter >= 55) ?? 50;
+    const xTicks: { value: number; px: number; label: string }[] = [];
+    const yTicks: { value: number; py: number; label: string }[] = [];
+    if (p.ready) {
+      const startX = Math.floor(p.visMinX / step) * step;
+      const endX = Math.ceil(p.visMaxX / step) * step;
+      for (let i = 0; i < 400; i++) {
+        const x = Number((startX + i * step).toFixed(4));
+        if (x > endX + 1e-6) break;
+        const px = p.padX + (x - view.x) * p.pxPerMeter;
+        if (px >= RULER_PX + 4 && px <= canvasSize.w - 4) {
+          xTicks.push({ value: x, px, label: String(Number(x.toFixed(2))) });
+        }
+      }
+      const startY = Math.floor(p.visMinY / step) * step;
+      const endY = Math.ceil(p.visMaxY / step) * step;
+      for (let i = 0; i < 400; i++) {
+        const y = Number((startY + i * step).toFixed(4));
+        if (y > endY + 1e-6) break;
+        const py = p.padY + (y - view.y) * p.pxPerMeter;
+        if (py >= RULER_PX + 4 && py <= canvasSize.h - 4) {
+          yTicks.push({ value: y, py, label: String(Number(y.toFixed(2))) });
+        }
+      }
     }
-    const startY = Math.floor(view.y / step) * step;
-    const endY = Math.ceil((view.y + view.h) / step) * step;
-    const yTicks: number[] = [];
-    for (let y = startY; y <= endY + 1e-6; y += step) {
-      yTicks.push(Number(y.toFixed(2)));
-    }
-    return { step, bar, font, xTicks, yTicks };
+    const cursorPx = cursorM && p.ready ? worldToCanvasPx(cursorM[0], cursorM[1]) : null;
+    return { step, xTicks, yTicks, cursorPx };
   });
 
   function uid(prefix: string): string {
@@ -286,7 +357,7 @@
     return snapPoint(raw, {
       gridM,
       endpoints: eps,
-      endpointRadiusM: Math.max(0.2, gridM * 0.9),
+      endpointRadiusM: gridM > 0 ? Math.min(0.25, gridM * 0.8) : Math.min(0.1, view.w * 0.006),
       anchor,
       ortho,
     });
@@ -296,8 +367,8 @@
     event.preventDefault();
     const factor = event.deltaY > 0 ? 1.14 : 0.88;
     const [mx, my] = clientToWorld(event.clientX, event.clientY);
-    const nextW = Math.max(3, Math.min(120, view.w * factor));
-    const nextH = Math.max(2.5, Math.min(90, view.h * factor));
+    const nextW = Math.max(0.5, Math.min(120, view.w * factor));
+    const nextH = Math.max(0.4, Math.min(90, view.h * factor));
     const rx = (mx - view.x) / view.w;
     const ry = (my - view.y) / view.h;
     view = { x: mx - rx * nextW, y: my - ry * nextH, w: nextW, h: nextH };
@@ -313,6 +384,7 @@
       wallStart = null;
       rectStart = null;
       polyPoints = [];
+      measurePoints = [];
       return;
     }
     if (event.button !== 0) return;
@@ -324,11 +396,21 @@
       return;
     }
 
+    if (tool === 'measure') {
+      const pt = snappedWorld(raw, measurePoints.length === 1 ? measurePoints[0] : null);
+      if (measurePoints.length === 1) {
+        measurePoints = [measurePoints[0], pt];
+      } else {
+        measurePoints = [pt];
+      }
+      return;
+    }
+
     if (tool === 'wall') {
       const pt = snappedWorld(raw, wallStart);
       if (!wallStart) {
         wallStart = pt;
-      } else if (distanceM(wallStart, pt) >= 0.05) {
+      } else if (distanceM(wallStart, pt) >= 0.01) {
         pushUndo();
         const wall: Wall = {
           id: uid('w'),
@@ -365,7 +447,7 @@
         const y1 = Math.min(rectStart[1], pt[1]);
         const x2 = Math.max(rectStart[0], pt[0]);
         const y2 = Math.max(rectStart[1], pt[1]);
-        if (x2 - x1 >= 0.2 && y2 - y1 >= 0.2) {
+        if (x2 - x1 >= 0.01 && y2 - y1 >= 0.01) {
           createZone([[x1, y1], [x2, y1], [x2, y2], [x1, y2]]);
         }
         rectStart = null;
@@ -375,7 +457,8 @@
 
     if (tool === 'zone_poly') {
       const pt = snappedWorld(raw, polyPoints.at(-1) ?? null);
-      if (polyPoints.length >= 3 && distanceM(pt, polyPoints[0]) <= Math.max(0.25, gridM * 1.2)) {
+      const closeRadius = Math.max(0.02, Math.min(0.25, gridM > 0 ? gridM * 1.2 : view.w * 0.012));
+      if (polyPoints.length >= 3 && distanceM(pt, polyPoints[0]) <= closeRadius) {
         createZone(polyPoints);
         polyPoints = [];
       } else {
@@ -387,26 +470,16 @@
     if (tool === 'fixture') {
       const pt = snappedWorld(raw);
       pushUndo();
-      const defaults: Record<FixtureKind, [number, number, string]> = {
-        stairs: [1.1, 2.8, 'Stairs'],
-        rack: [0.8, 0.9, 'Rack'],
-        panel: [0.6, 0.4, 'Panel'],
-        table: [1.6, 0.9, 'Table'],
-        desk: [1.5, 0.75, 'Desk'],
-        shelf: [1.2, 0.45, 'Shelf'],
-        cabinet: [1.0, 0.55, 'Cabinet'],
-        bed: [1.8, 2.1, 'Bed'],
-        counter: [2.2, 0.65, 'Counter'],
-        tree: [2.4, 2.4, 'Tree'],
-      };
-      const [w, h, lbl] = defaults[fixtureKind];
+      const preset = getFixturePreset(fixtureKind);
+      const w = preset.defaultW;
+      const h = preset.defaultH;
       const fix: Fixture = {
         id: uid('fix'),
         level_id: activeLevelId,
         kind: fixtureKind,
-        label: lbl,
-        x_m: roundM(pt[0] - w / 2, 0.05),
-        y_m: roundM(pt[1] - h / 2, 0.05),
+        label: fixtureKind === 'tree' || fixtureKind === 'toilet' || fixtureKind === 'pillar' ? '' : preset.label.split(' / ')[0],
+        x_m: roundM(pt[0] - w / 2, 0.01),
+        y_m: roundM(pt[1] - h / 2, 0.01),
         width_m: w,
         height_m: h,
         rotation_deg: 0,
@@ -428,10 +501,10 @@
   function addOpeningToWall(wall: Wall, kind: Opening['kind'], centerOffsetM?: number) {
     const len = distanceM(wall.a, wall.b);
     const defaultWidth = kind === 'door' ? 0.9 : kind === 'window' ? 1.4 : 1.2;
-    const width = roundM(Math.min(defaultWidth, Math.max(0.4, len - 0.15)), 0.05);
-    if (width <= 0.2 || len < 0.45) return;
+    const width = roundM(Math.min(defaultWidth, Math.max(0.01, len - 0.02)), 0.01);
+    if (width < 0.01 || len < 0.02) return;
     const targetCenter = centerOffsetM ?? len / 2;
-    const offset = roundM(Math.max(0.05, Math.min(len - width - 0.05, targetCenter - width / 2)), 0.05);
+    const offset = roundM(Math.max(0, Math.min(len - width, targetCenter - width / 2)), 0.01);
     if (offset + width > len + 1e-3) return;
     pushUndo();
     const op: Opening = {
@@ -490,7 +563,11 @@
 
   function handlePointerMove(event: PointerEvent) {
     const raw = clientToWorld(event.clientX, event.clientY);
-    const anchor = tool === 'wall' ? wallStart : tool === 'zone_poly' ? (polyPoints.at(-1) ?? null) : null;
+    const anchor = tool === 'wall'
+      ? wallStart
+      : tool === 'zone_poly'
+        ? (polyPoints.at(-1) ?? null)
+        : (tool === 'measure' && measurePoints.length === 1 ? measurePoints[0] : null);
     cursorM = snappedWorld(raw, anchor);
 
     if (dragState) {
@@ -505,8 +582,8 @@
         const fix = draft.fixtures.find(f => f.id === ds.id);
         if (fix) {
           const snapped = snappedWorld([raw[0] - ds.offsetX, raw[1] - ds.offsetY]);
-          const nx = roundM(snapped[0], 0.05);
-          const ny = roundM(snapped[1], 0.05);
+          const nx = roundM(snapped[0], 0.01);
+          const ny = roundM(snapped[1], 0.01);
           if (nx !== fix.x_m || ny !== fix.y_m) {
             if (!ds.moved) { pushUndo(); ds.moved = true; }
             fix.x_m = nx;
@@ -519,7 +596,7 @@
         if (wall) {
           const other = ds.end === 'a' ? wall.b : wall.a;
           const snapped = snappedWorld(raw, other, wall.id);
-          if (distanceM(other, snapped) >= 0.1 && (snapped[0] !== wall[ds.end][0] || snapped[1] !== wall[ds.end][1])) {
+          if (distanceM(other, snapped) >= 0.01 && (snapped[0] !== wall[ds.end][0] || snapped[1] !== wall[ds.end][1])) {
             if (!ds.moved) { pushUndo(); ds.moved = true; }
             wall[ds.end] = snapped;
             const newLen = distanceM(wall.a, wall.b);
@@ -530,7 +607,7 @@
       } else if (ds.kind === 'wall_body') {
         const wall = draft.walls.find(w => w.id === ds.id);
         if (wall) {
-          const step = gridM > 0 ? gridM : 0.05;
+          const step = gridM > 0 ? gridM : 0.01;
           const dx = roundM(raw[0] - ds.startWorld[0], step);
           const dy = roundM(raw[1] - ds.startWorld[1], step);
           if (Math.abs(dx) > 1e-4 || Math.abs(dy) > 1e-4) {
@@ -555,7 +632,7 @@
       } else if (ds.kind === 'zone_body') {
         const zone = draft.zones.find(z => z.id === ds.id);
         if (zone) {
-          const step = gridM > 0 ? gridM : 0.05;
+          const step = gridM > 0 ? gridM : 0.01;
           const dx = roundM(raw[0] - ds.startWorld[0], step);
           const dy = roundM(raw[1] - ds.startWorld[1], step);
           if (Math.abs(dx) > 1e-4 || Math.abs(dy) > 1e-4) {
@@ -567,7 +644,7 @@
       } else if (ds.kind === 'building_body') {
         const bld = draft.buildings.find(b => b.id === ds.id);
         if (bld) {
-          const step = gridM > 0 ? gridM : 0.1;
+          const step = gridM > 0 ? gridM : 0.01;
           const nx = roundM(raw[0] - ds.offsetX, step);
           const ny = roundM(raw[1] - ds.offsetY, step);
           if (nx !== bld.origin_m[0] || ny !== bld.origin_m[1]) {
@@ -653,6 +730,114 @@
     selection = null;
   }
 
+  function duplicateSelected() {
+    if (!selection) return;
+    const off = Math.max(0.2, gridM > 0 ? gridM : 0.2);
+    if (selection.type === 'fixture' && selectedFixture) {
+      pushUndo();
+      const copy: Fixture = {
+        ...structuredClone($state.snapshot(selectedFixture)),
+        id: uid('fix'),
+        x_m: roundM(selectedFixture.x_m + off, 0.01),
+        y_m: roundM(selectedFixture.y_m + off, 0.01),
+      };
+      draft.fixtures = [...draft.fixtures, copy];
+      selection = { type: 'fixture', id: copy.id };
+    } else if (selection.type === 'wall' && selectedWall) {
+      pushUndo();
+      const copy: Wall = {
+        ...structuredClone($state.snapshot(selectedWall)),
+        id: uid('w'),
+        a: [roundM(selectedWall.a[0] + off, 0.01), roundM(selectedWall.a[1] + off, 0.01)],
+        b: [roundM(selectedWall.b[0] + off, 0.01), roundM(selectedWall.b[1] + off, 0.01)],
+        openings: selectedWall.openings.map(op => ({ ...op, id: uid('op') })),
+      };
+      draft.walls = [...draft.walls, copy];
+      selection = { type: 'wall', id: copy.id };
+    } else if (selection.type === 'zone' && selectedZone) {
+      pushUndo();
+      const siblings = new Set(
+        levelZones.filter(z => z.parent_id === selectedZone.parent_id).map(z => z.slug),
+      );
+      let slug = `${selectedZone.slug}_copy`;
+      let idx = 2;
+      while (siblings.has(slug)) slug = `${selectedZone.slug}_${idx++}`;
+      const copy: Zone = {
+        ...structuredClone($state.snapshot(selectedZone)),
+        id: uid('z'),
+        slug,
+        name: `${selectedZone.name} (copy)`,
+        polygon: selectedZone.polygon.map(([x, y]) => [roundM(x + off, 0.01), roundM(y + off, 0.01)]),
+      };
+      draft.zones = [...draft.zones, copy];
+      selection = { type: 'zone', id: copy.id };
+    }
+  }
+
+  function nudgeSelected(dx: number, dy: number) {
+    if (!selection) return;
+    if (selection.type === 'fixture' && selectedFixture) {
+      pushUndo();
+      selectedFixture.x_m = roundM(selectedFixture.x_m + dx, 0.01);
+      selectedFixture.y_m = roundM(selectedFixture.y_m + dy, 0.01);
+      draft.fixtures = [...draft.fixtures];
+    } else if (selection.type === 'wall' && selectedWall) {
+      pushUndo();
+      selectedWall.a = [roundM(selectedWall.a[0] + dx, 0.01), roundM(selectedWall.a[1] + dy, 0.01)];
+      selectedWall.b = [roundM(selectedWall.b[0] + dx, 0.01), roundM(selectedWall.b[1] + dy, 0.01)];
+      draft.walls = [...draft.walls];
+    } else if (selection.type === 'zone' && selectedZone) {
+      pushUndo();
+      selectedZone.polygon = selectedZone.polygon.map(([x, y]) => [roundM(x + dx, 0.01), roundM(y + dy, 0.01)]);
+      draft.zones = [...draft.zones];
+    } else if (selection.type === 'building' && selectedBuilding) {
+      pushUndo();
+      selectedBuilding.origin_m = [
+        roundM(selectedBuilding.origin_m[0] + dx, 0.01),
+        roundM(selectedBuilding.origin_m[1] + dy, 0.01),
+      ];
+      draft.buildings = [...draft.buildings];
+    }
+  }
+
+  function rotateSelectedFixture(deltaDeg: number) {
+    if (selection?.type !== 'fixture' || !selectedFixture) return;
+    pushUndo();
+    selectedFixture.rotation_deg = (((selectedFixture.rotation_deg + deltaDeg) % 360) + 360) % 360;
+    draft.fixtures = [...draft.fixtures];
+  }
+
+  function splitWallAtMidpoint(wall: Wall) {
+    const len = distanceM(wall.a, wall.b);
+    if (len < 0.04) return;
+    const half = len / 2;
+    const mid: Point2D = [roundM((wall.a[0] + wall.b[0]) / 2, 0.01), roundM((wall.a[1] + wall.b[1]) / 2, 0.01)];
+    const firstOps = wall.openings.filter(op => op.offset_m + op.width_m <= half + 1e-3);
+    const secondOps = wall.openings
+      .filter(op => op.offset_m >= half - 1e-3)
+      .map(op => ({ ...op, id: uid('op'), offset_m: roundM(Math.max(0, op.offset_m - half), 0.01) }));
+    pushUndo();
+    const w1: Wall = { ...wall, b: mid, openings: firstOps };
+    const w2: Wall = {
+      id: uid('w'),
+      level_id: wall.level_id,
+      a: mid,
+      b: [...wall.b],
+      thickness_m: wall.thickness_m,
+      kind: wall.kind,
+      openings: secondOps,
+    };
+    draft.walls = draft.walls.flatMap(w => w.id === wall.id ? [w1, w2] : [w]);
+    selection = { type: 'wall', id: w1.id };
+  }
+
+  function handleExit() {
+    if (dirty && !window.confirm('You have unsaved changes. Exit the editor and discard them?')) {
+      return;
+    }
+    onCancel();
+  }
+
   function deleteLevel(levelId: string) {
     if (draft.levels.length <= 1) return;
     pushUndo();
@@ -690,15 +875,15 @@
   }
 
   function resizeBuildingFootprint(bld: Building, nextW: number, nextH: number) {
-    if (!Number.isFinite(nextW) || !Number.isFinite(nextH) || nextW < 1 || nextH < 1) return;
+    if (!Number.isFinite(nextW) || !Number.isFinite(nextH) || nextW < 0.01 || nextH < 0.01) return;
     const oldBounds = buildingBounds(bld);
     if (oldBounds.width <= 0 || oldBounds.height <= 0) return;
     pushUndo();
     bld.footprint = [
       [oldBounds.minX, oldBounds.minY],
-      [roundM(oldBounds.minX + nextW, 0.05), oldBounds.minY],
-      [roundM(oldBounds.minX + nextW, 0.05), roundM(oldBounds.minY + nextH, 0.05)],
-      [oldBounds.minX, roundM(oldBounds.minY + nextH, 0.05)],
+      [roundM(oldBounds.minX + nextW, 0.01), oldBounds.minY],
+      [roundM(oldBounds.minX + nextW, 0.01), roundM(oldBounds.minY + nextH, 0.01)],
+      [oldBounds.minX, roundM(oldBounds.minY + nextH, 0.01)],
     ];
     draft.buildings = [...draft.buildings];
   }
@@ -706,7 +891,7 @@
   function insertBuildingCorner(bld: Building, afterIndex: number, startDragInLocal?: boolean) {
     const a = bld.footprint[afterIndex];
     const b = bld.footprint[(afterIndex + 1) % bld.footprint.length];
-    const mid: Point2D = [roundM((a[0] + b[0]) / 2, 0.05), roundM((a[1] + b[1]) / 2, 0.05)];
+    const mid: Point2D = [roundM((a[0] + b[0]) / 2, 0.01), roundM((a[1] + b[1]) / 2, 0.01)];
     pushUndo();
     bld.footprint = [
       ...bld.footprint.slice(0, afterIndex + 1),
@@ -729,7 +914,7 @@
   function insertZoneCorner(zone: Zone, afterIndex: number) {
     const a = zone.polygon[afterIndex];
     const b = zone.polygon[(afterIndex + 1) % zone.polygon.length];
-    const mid: Point2D = [roundM((a[0] + b[0]) / 2, 0.05), roundM((a[1] + b[1]) / 2, 0.05)];
+    const mid: Point2D = [roundM((a[0] + b[0]) / 2, 0.01), roundM((a[1] + b[1]) / 2, 0.01)];
     pushUndo();
     zone.polygon = [
       ...zone.polygon.slice(0, afterIndex + 1),
@@ -761,7 +946,7 @@
       for (let i = 0; i < fp.length; i++) {
         const a: Point2D = [fp[i][0], fp[i][1]];
         const b: Point2D = [fp[(i + 1) % fp.length][0], fp[(i + 1) % fp.length][1]];
-        if (distanceM(a, b) < 0.05) continue;
+        if (distanceM(a, b) < 0.01) continue;
         created.push({
           id: uid('w'),
           level_id: lvl.id,
@@ -789,7 +974,7 @@
     if (!lvl.footprint) return;
     const a = lvl.footprint[afterIndex];
     const b = lvl.footprint[(afterIndex + 1) % lvl.footprint.length];
-    const mid: Point2D = [roundM((a[0] + b[0]) / 2, 0.05), roundM((a[1] + b[1]) / 2, 0.05)];
+    const mid: Point2D = [roundM((a[0] + b[0]) / 2, 0.01), roundM((a[1] + b[1]) / 2, 0.01)];
     pushUndo();
     lvl.footprint = [
       ...lvl.footprint.slice(0, afterIndex + 1),
@@ -816,17 +1001,17 @@
     const maxX = Math.max(...xs);
     const minY = Math.min(...ys);
     const maxY = Math.max(...ys);
-    return { minX, minY, maxX, maxY, width: roundM(maxX - minX, 0.05), height: roundM(maxY - minY, 0.05) };
+    return { minX, minY, maxX, maxY, width: roundM(maxX - minX, 0.01), height: roundM(maxY - minY, 0.01) };
   }
 
   function setLevelFootprintRect(lvl: Level, minX: number, minY: number, width: number, height: number) {
-    if (!Number.isFinite(width) || !Number.isFinite(height) || width < 1 || height < 1) return;
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width < 0.01 || height < 0.01) return;
     pushUndo();
     lvl.footprint = [
-      [roundM(minX, 0.05), roundM(minY, 0.05)],
-      [roundM(minX + width, 0.05), roundM(minY, 0.05)],
-      [roundM(minX + width, 0.05), roundM(minY + height, 0.05)],
-      [roundM(minX, 0.05), roundM(minY + height, 0.05)],
+      [roundM(minX, 0.01), roundM(minY, 0.01)],
+      [roundM(minX + width, 0.01), roundM(minY, 0.01)],
+      [roundM(minX + width, 0.01), roundM(minY + height, 0.01)],
+      [roundM(minX, 0.01), roundM(minY + height, 0.01)],
     ];
     draft.levels = [...draft.levels];
   }
@@ -840,7 +1025,7 @@
 
   function updateWallLength(wall: Wall, rawVal: string) {
     const num = Number(rawVal);
-    if (!Number.isFinite(num) || num < 0.1) return;
+    if (!Number.isFinite(num) || num < 0.01) return;
     pushUndo();
     const resized = resizeWallToLength(wall, num);
     draft.walls = draft.walls.map(w => w.id === wall.id ? resized : w);
@@ -864,7 +1049,7 @@
   }
 
   function resizeRectZone(zone: Zone, nextW: number, nextH: number) {
-    if (!Number.isFinite(nextW) || !Number.isFinite(nextH) || nextW < 0.2 || nextH < 0.2) return;
+    if (!Number.isFinite(nextW) || !Number.isFinite(nextH) || nextW < 0.01 || nextH < 0.01) return;
     const b = zoneBounds(zone);
     pushUndo();
     zone.polygon = [
@@ -891,7 +1076,7 @@
     }
     const a = zone.polygon[bestIdx];
     const b = zone.polygon[(bestIdx + 1) % zone.polygon.length];
-    const mid: Point2D = [roundM((a[0] + b[0]) / 2, 0.05), roundM((a[1] + b[1]) / 2, 0.05)];
+    const mid: Point2D = [roundM((a[0] + b[0]) / 2, 0.01), roundM((a[1] + b[1]) / 2, 0.01)];
     pushUndo();
     zone.polygon = [
       ...zone.polygon.slice(0, bestIdx + 1),
@@ -903,15 +1088,15 @@
 
   function addBuilding() {
     const name = newBuildingName.trim() || 'Building';
-    const w = Math.max(1, Number(newBuildingW) || 6);
-    const h = Math.max(1, Number(newBuildingH) || 5);
+    const w = Math.max(0.01, Number(newBuildingW) || 6);
+    const h = Math.max(0.01, Number(newBuildingH) || 5);
     pushUndo();
     const bId = uid('bld');
     const lId = uid('lvl');
     const bld: Building = {
       id: bId,
       name,
-      origin_m: [roundM(draft.site.width_m / 2 - w / 2, 0.5), roundM(draft.site.height_m / 2 - h / 2, 0.5)],
+      origin_m: [roundM(draft.site.width_m / 2 - w / 2, 0.01), roundM(draft.site.height_m / 2 - h / 2, 0.01)],
       rotation_deg: 0,
       footprint: [[0, 0], [w, 0], [w, h], [0, h]],
     };
@@ -1012,6 +1197,9 @@
     try {
       await onSave(structuredClone($state.snapshot(draft)));
       dirty = false;
+      savedFlash = true;
+      if (savedFlashTimer) clearTimeout(savedFlashTimer);
+      savedFlashTimer = setTimeout(() => { savedFlash = false; }, 2800);
     } catch (err) {
       saveError = err instanceof Error ? err.message : 'Failed to save floor plan';
     } finally {
@@ -1021,16 +1209,41 @@
 
   onMount(() => {
     const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (!saving && validationErrors.length === 0) void handleSave();
+        return;
+      }
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) redo();
         else undo();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'd') {
+        if (selection) {
+          e.preventDefault();
+          duplicateSelected();
+        }
+      } else if (e.key.toLowerCase() === 'r' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (selection?.type === 'fixture') {
+          e.preventDefault();
+          rotateSelectedFixture(e.shiftKey ? -90 : 90);
+        }
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        if (selection) {
+          e.preventDefault();
+          const base = gridM > 0 ? gridM : 0.01;
+          const step = e.shiftKey ? Math.max(0.1, base * 10) : base;
+          const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+          const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+          nudgeSelected(dx, dy);
+        }
       } else if (e.key === 'Escape') {
         wallStart = null;
         rectStart = null;
         polyPoints = [];
+        measurePoints = [];
         if (tool !== 'select') tool = 'select';
         else selection = null;
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
@@ -1040,9 +1253,17 @@
         }
       }
     };
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!dirty) return;
+      e.preventDefault();
+      e.returnValue = '';
+    };
     window.addEventListener('keydown', onKey);
+    window.addEventListener('beforeunload', onBeforeUnload);
     return () => {
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      if (savedFlashTimer) clearTimeout(savedFlashTimer);
       if (blueprintUrl) URL.revokeObjectURL(blueprintUrl);
     };
   });
@@ -1068,6 +1289,7 @@
       <label class="fp-inline-ctl">
         Snap
         <select bind:value={gridM}>
+          <option value={0.01}>1 cm</option>
           <option value={0.05}>5 cm</option>
           <option value={0.1}>10 cm</option>
           <option value={0.25}>25 cm</option>
@@ -1078,13 +1300,23 @@
       <label class="fp-inline-ctl">
         <input type="checkbox" bind:checked={ortho} /> Ortho 45°
       </label>
+      <div class="fp-divider"></div>
+      <label class="fp-inline-ctl" title="Show zones"><input type="checkbox" bind:checked={showZones} /> Zones</label>
+      <label class="fp-inline-ctl" title="Show fixtures"><input type="checkbox" bind:checked={showFixtures} /> Fixtures</label>
+      <label class="fp-inline-ctl" title="Show wall dimensions"><input type="checkbox" bind:checked={showDimensions} /> Dims</label>
+      {#if belowLevel}
+        <label class="fp-inline-ctl" title={`Ghost ${belowLevel.name} underneath for alignment`}><input type="checkbox" bind:checked={showOnionSkin} /> Below floor</label>
+      {/if}
+      <div class="fp-divider"></div>
       <button type="button" class="light fp-btn-sm" onclick={undo} disabled={!undoStack.length} title="Undo (Ctrl+Z)">↶ Undo</button>
       <button type="button" class="light fp-btn-sm" onclick={redo} disabled={!redoStack.length} title="Redo (Ctrl+Shift+Z)">↷ Redo</button>
       <button type="button" class="light fp-btn-sm" onclick={fitLevel}>Fit</button>
     </div>
 
     <div class="fp-editor-top-right">
-      {#if validationErrors.length > 0}
+      {#if savedFlash}
+        <span class="tag status-ok">Saved{currentRevision ? ` · r${currentRevision}` : ''}</span>
+      {:else if validationErrors.length > 0}
         <span class="tag status-error" title={validationErrors.join('\n')}>{validationErrors.length} issue{validationErrors.length === 1 ? '' : 's'}</span>
       {:else}
         <span class="tag status-ok">Valid plan</span>
@@ -1092,9 +1324,9 @@
       {#if onDeletePlan}
         <button type="button" class="danger fp-btn-sm" onclick={onDeletePlan} disabled={saving}>Delete plan</button>
       {/if}
-      <button type="button" class="light fp-btn-sm" onclick={onCancel} disabled={saving}>Exit editor</button>
-      <button type="button" class="primary fp-btn-sm" onclick={handleSave} disabled={saving || validationErrors.length > 0}>
-        {saving ? 'Saving…' : dirty ? 'Save floor plan*' : 'Save floor plan'}
+      <button type="button" class="light fp-btn-sm" onclick={handleExit} disabled={saving}>Exit editor</button>
+      <button type="button" class="primary fp-btn-sm" onclick={handleSave} disabled={saving || validationErrors.length > 0} title="Save progress without exiting (Ctrl+S)">
+        {saving ? 'Saving…' : dirty ? 'Save*' : 'Save'}
       </button>
     </div>
   </header>
@@ -1107,8 +1339,8 @@
     <div class="fp-quick-popover">
       <strong>New building</strong>
       <label>Name <input type="text" bind:value={newBuildingName} /></label>
-      <label>Width (m) <input type="number" step="0.5" min="1" bind:value={newBuildingW} /></label>
-      <label>Depth (m) <input type="number" step="0.5" min="1" bind:value={newBuildingH} /></label>
+      <label>Width (m) <input type="number" step="0.01" min="0.01" bind:value={newBuildingW} /></label>
+      <label>Depth (m) <input type="number" step="0.01" min="0.01" bind:value={newBuildingH} /></label>
       <button type="button" class="primary fp-btn-sm" onclick={addBuilding}>Create building</button>
       <button type="button" class="light fp-btn-sm" onclick={() => showAddBuilding = false}>Cancel</button>
     </div>
@@ -1132,7 +1364,7 @@
           </select>
         </label>
         <label>Name <input type="text" bind:value={newLevelName} /></label>
-        <label>Elevation (m) <input type="number" step="0.1" bind:value={newLevelElevation} /></label>
+        <label>Elevation (m) <input type="number" step="0.01" bind:value={newLevelElevation} /></label>
         <label>Path prefix <input type="text" class="mono" bind:value={newLevelPrefix} /></label>
         <button type="button" class="primary fp-btn-sm" onclick={addLevel} disabled={Boolean(duplicateStoryWarning)}>Create story</button>
         <button type="button" class="light fp-btn-sm" onclick={() => showAddLevel = false}>Cancel</button>
@@ -1160,12 +1392,13 @@
           ['zone_rect', 'Zone (Rect)'],
           ['zone_poly', 'Zone (Poly)'],
           ['fixture', 'Add fixture'],
+          ['measure', 'Measure'],
         ] as [id, label]}
           <button
             type="button"
             class="fp-tool-btn"
             class:active={tool === id}
-            onclick={() => { tool = id as Tool; wallStart = null; rectStart = null; polyPoints = []; }}
+            onclick={() => { tool = id as Tool; wallStart = null; rectStart = null; polyPoints = []; measurePoints = []; }}
           >
             {label}
           </button>
@@ -1173,7 +1406,11 @@
       </div>
 
       {#if tool === 'select'}
-        <p class="muted fp-tool-tip">Click any wall, zone, fixture, or building to edit, drag handles, or press Delete.</p>
+        <p class="muted fp-tool-tip">Click elements to edit/drag. Shortcuts: Ctrl+S save, Ctrl+D duplicate, Arrows nudge, R rotate, Del delete.</p>
+      {/if}
+
+      {#if tool === 'measure'}
+        <p class="muted fp-tool-tip">Click two points to measure distance, ΔX, and ΔY. Right-click or Esc clears.</p>
       {/if}
 
       {#if tool === 'wall'}
@@ -1193,9 +1430,15 @@
         <div class="fp-tool-group">
           <span class="fp-tool-heading">Fixture kind</span>
           <select bind:value={fixtureKind}>
-            {#each FIXTURE_KINDS as fk}<option value={fk}>{fk}</option>{/each}
+            {#each FIXTURE_GROUPS as group (group.label)}
+              <optgroup label={group.label}>
+                {#each group.items as item (item.kind)}
+                  <option value={item.kind}>{item.label}</option>
+                {/each}
+              </optgroup>
+            {/each}
           </select>
-          <p class="muted fp-tool-tip">Click on plan to place fixture.</p>
+          <p class="muted fp-tool-tip">Click on plan to place fixture. Press R to rotate 90°.</p>
         </div>
       {/if}
 
@@ -1222,7 +1465,7 @@
             <p class="muted fp-tool-tip">Click 2 ends of a known wall ({calPoints.length}/2).</p>
             {#if calPoints.length === 2}
               <label class="fp-tool-tip">Known length (m)
-                <input type="number" step="0.1" bind:value={calKnownMeters} />
+                <input type="number" step="0.01" min="0.01" bind:value={calKnownMeters} />
               </label>
               <button type="button" class="primary fp-btn-sm" onclick={applyCalibration}>Apply scale</button>
             {/if}
@@ -1233,7 +1476,7 @@
     </aside>
 
     <!-- Center Metric Canvas -->
-    <div class="fp-editor-canvas-wrap">
+    <div class="fp-editor-canvas-wrap" bind:clientWidth={canvasSize.w} bind:clientHeight={canvasSize.h}>
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
       <svg
         bind:this={svgEl}
@@ -1312,8 +1555,14 @@
           />
         {/if}
 
+        <!-- Ghosted floor below (onion-skin for aligning walls & stairs across stories) -->
+        {#if showOnionSkin && belowLevel}
+          {@html renderLevelGeometrySvg(draft, belowLevel, { ghost: true, showZones, showDimensions: false })}
+        {/if}
+
         <!-- Zones (parents first, then nested/overlapping) -->
-        {#each [...levelZones.filter(z => !z.parent_id), ...levelZones.filter(z => Boolean(z.parent_id))] as zone (zone.id)}
+        {#if showZones}
+          {#each [...levelZones.filter(z => !z.parent_id), ...levelZones.filter(z => Boolean(z.parent_id))] as zone (zone.id)}
           {@const st = ZONE_STYLES[zone.kind] ?? ZONE_STYLES.custom}
           {@const isSel = selection?.type === 'zone' && selection.id === zone.id}
           {@const c = polygonCentroid(zone.polygon)}
@@ -1352,7 +1601,8 @@
               {polygonAreaM2(zone.polygon).toFixed(1)} m²
             </text>
           </g>
-        {/each}
+          {/each}
+        {/if}
 
         <!-- Buildings on Outdoor level (rendered above outdoor lawn so clicking selects them cleanly) -->
         {#if !activeBuilding}
@@ -1393,50 +1643,26 @@
         {/if}
 
         <!-- Fixtures -->
-        {#each levelFixtures as fix (fix.id)}
-          {@const isSel = selection?.type === 'fixture' && selection.id === fix.id}
-          {@const cx = fix.x_m + fix.width_m / 2}
-          {@const cy = fix.y_m + fix.height_m / 2}
-          <g
-            transform={fix.rotation_deg ? `rotate(${fix.rotation_deg} ${cx} ${cy})` : undefined}
-            class="fp-selectable"
-            role="button"
-            tabindex="0"
-            aria-label={`Select fixture ${fix.label || fix.kind}`}
-            onpointerdown={e => {
-              if (tool !== 'select' || e.button !== 0 || e.altKey) return;
-              e.stopPropagation();
-              selection = { type: 'fixture', id: fix.id };
-              const pt = clientToWorld(e.clientX, e.clientY);
-              dragState = { kind: 'fixture', id: fix.id, offsetX: pt[0] - fix.x_m, offsetY: pt[1] - fix.y_m, moved: false };
-            }}
-          >
-            {#if fix.kind === 'tree'}
-              <circle cx={cx} cy={cy} r={Math.min(fix.width_m, fix.height_m) / 2} fill="#c5dbb7" fill-opacity="0.75" stroke={isSel ? '#20635c' : '#7da16b'} stroke-width={isSel ? 0.09 : 0.05} />
-              <circle cx={cx} cy={cy} r={Math.min(fix.width_m, fix.height_m) * 0.08} fill="#6d5640" />
-            {:else}
-              <rect
-                x={fix.x_m}
-                y={fix.y_m}
-                width={fix.width_m}
-                height={fix.height_m}
-                rx="0.06"
-                fill={fix.kind === 'rack' || fix.kind === 'panel' ? '#d4e4e8' : '#e6ddd0'}
-                stroke={isSel ? '#20635c' : (fix.kind === 'rack' || fix.kind === 'panel' ? '#4d7c8a' : '#a99a84')}
-                stroke-width={isSel ? 0.09 : 0.045}
-              />
-              {#if fix.kind === 'stairs'}
-                {#each Array.from({ length: Math.max(3, Math.round(fix.height_m / 0.3) - 1) }, (_, i) => i + 1) as step}
-                  {@const y = fix.y_m + (fix.height_m * step) / Math.max(4, Math.round(fix.height_m / 0.3))}
-                  <line x1={fix.x_m} y1={y} x2={fix.x_m + fix.width_m} y2={y} stroke="#8f9fa5" stroke-width="0.03" />
-                {/each}
-              {/if}
-              {#if fix.label}
-                <text x={cx} y={cy} text-anchor="middle" dominant-baseline="middle" font-size="0.24" fill="#32464e" pointer-events="none">{fix.label}</text>
-              {/if}
-            {/if}
-          </g>
-        {/each}
+        {#if showFixtures}
+          {#each levelFixtures as fix (fix.id)}
+            {@const isSel = selection?.type === 'fixture' && selection.id === fix.id}
+            <g
+              class="fp-selectable"
+              role="button"
+              tabindex="0"
+              aria-label={`Select fixture ${fix.label || fix.kind}`}
+              onpointerdown={e => {
+                if (tool !== 'select' || e.button !== 0 || e.altKey) return;
+                e.stopPropagation();
+                selection = { type: 'fixture', id: fix.id };
+                const pt = clientToWorld(e.clientX, e.clientY);
+                dragState = { kind: 'fixture', id: fix.id, offsetX: pt[0] - fix.x_m, offsetY: pt[1] - fix.y_m, moved: false };
+              }}
+            >
+              {@html renderFixtureSvg(fix, false, isSel)}
+            </g>
+          {/each}
+        {/if}
 
         <!-- Walls + Openings -->
         {#each levelWalls as wall (wall.id)}
@@ -1489,7 +1715,7 @@
                 <line x1={op.p1[0]} y1={op.p1[1]} x2={op.p2[0]} y2={op.p2[1]} stroke="#9cb0b6" stroke-width="0.05" stroke-dasharray="0.12 0.1" />
               {/if}
             {/each}
-            {#if len >= 0.6}
+            {#if showDimensions && (len >= 0.6 || isSel)}
               {@const mx = (wall.a[0] + wall.b[0]) / 2}
               {@const my = (wall.a[1] + wall.b[1]) / 2}
               {@const ux = (wall.b[0] - wall.a[0]) / len}
@@ -1694,6 +1920,40 @@
           <circle cx={hoveredOpeningPos.pt[0]} cy={hoveredOpeningPos.pt[1]} r="0.18" fill="#2a8795" fill-opacity="0.35" stroke="#2a8795" stroke-width="0.06" pointer-events="none" />
         {/if}
 
+        {#if tool === 'measure' && measurePoints.length > 0}
+          {@const mStart = measurePoints[0]}
+          {@const mEnd = measurePoints.length === 2 ? measurePoints[1] : cursorM}
+          <circle cx={mStart[0]} cy={mStart[1]} r={canvasProjection.metersPerPx * 4.5} fill="#c45d3a" stroke="#ffffff" stroke-width={canvasProjection.metersPerPx * 1.5} pointer-events="none" />
+          {#if mEnd}
+            {@const mDist = distanceM(mStart, mEnd)}
+            {@const mdx = Math.abs(mEnd[0] - mStart[0])}
+            {@const mdy = Math.abs(mEnd[1] - mStart[1])}
+            <line
+              x1={mStart[0]} y1={mStart[1]} x2={mEnd[0]} y2={mEnd[1]}
+              stroke="#c45d3a"
+              stroke-width={canvasProjection.metersPerPx * 2}
+              stroke-dasharray={`${canvasProjection.metersPerPx * 6} ${canvasProjection.metersPerPx * 4}`}
+              pointer-events="none"
+            />
+            <circle cx={mEnd[0]} cy={mEnd[1]} r={canvasProjection.metersPerPx * 4.5} fill="#c45d3a" stroke="#ffffff" stroke-width={canvasProjection.metersPerPx * 1.5} pointer-events="none" />
+            <text
+              x={(mStart[0] + mEnd[0]) / 2}
+              y={(mStart[1] + mEnd[1]) / 2 - canvasProjection.metersPerPx * 14}
+              text-anchor="middle"
+              font-size={canvasProjection.metersPerPx * 12}
+              font-weight="700"
+              font-family="ui-monospace, monospace"
+              fill="#9e3d1e"
+              paint-order="stroke"
+              stroke="#ffffff"
+              stroke-width={canvasProjection.metersPerPx * 4}
+              pointer-events="none"
+            >
+              {mDist.toFixed(2)} m (ΔX {mdx.toFixed(2)} · ΔY {mdy.toFixed(2)})
+            </text>
+          {/if}
+        {/if}
+
         {#if tool === 'calibrate' && calPoints.length > 0}
           {#each calPoints as cp}
             <circle cx={cp[0]} cy={cp[1]} r="0.16" fill="#c45d3a" stroke="#fff" stroke-width="0.05" />
@@ -1707,78 +1967,86 @@
           <circle cx={cursorM[0]} cy={cursorM[1]} r="0.09" fill="#20635c" pointer-events="none" />
         {/if}
 
-        <!-- Origin (0,0) reference axes & live X/Y crosshair + viewport rulers -->
+        <!-- Origin (0,0) reference axes & live X/Y crosshair -->
         <g pointer-events="none">
           <!-- Subtle origin axes (x=0, y=0) -->
-          <line x1={0} y1={view.y} x2={0} y2={view.y + view.h} stroke="#20635c" stroke-opacity="0.22" stroke-width={rulerGuide.bar * 0.045} stroke-dasharray={`${rulerGuide.bar * 0.25} ${rulerGuide.bar * 0.18}`} />
-          <line x1={view.x} y1={0} x2={view.x + view.w} y2={0} stroke="#20635c" stroke-opacity="0.22" stroke-width={rulerGuide.bar * 0.045} stroke-dasharray={`${rulerGuide.bar * 0.25} ${rulerGuide.bar * 0.18}`} />
+          <line
+            x1={0} y1={canvasProjection.visMinY}
+            x2={0} y2={canvasProjection.visMaxY}
+            stroke="#20635c" stroke-opacity="0.22"
+            stroke-width={canvasProjection.metersPerPx * 1.1}
+            stroke-dasharray={`${canvasProjection.metersPerPx * 6} ${canvasProjection.metersPerPx * 4}`}
+          />
+          <line
+            x1={canvasProjection.visMinX} y1={0}
+            x2={canvasProjection.visMaxX} y2={0}
+            stroke="#20635c" stroke-opacity="0.22"
+            stroke-width={canvasProjection.metersPerPx * 1.1}
+            stroke-dasharray={`${canvasProjection.metersPerPx * 6} ${canvasProjection.metersPerPx * 4}`}
+          />
 
           <!-- Live cursor X/Y crosshair lines -->
           {#if cursorM}
-            <line x1={cursorM[0]} y1={view.y + rulerGuide.bar} x2={cursorM[0]} y2={view.y + view.h} stroke="#20635c" stroke-opacity="0.32" stroke-width={rulerGuide.bar * 0.04} stroke-dasharray={`${rulerGuide.bar * 0.2} ${rulerGuide.bar * 0.15}`} />
-            <line x1={view.x + rulerGuide.bar} y1={cursorM[1]} x2={view.x + view.w} y2={cursorM[1]} stroke="#20635c" stroke-opacity="0.32" stroke-width={rulerGuide.bar * 0.04} stroke-dasharray={`${rulerGuide.bar * 0.2} ${rulerGuide.bar * 0.15}`} />
+            <line
+              x1={cursorM[0]} y1={canvasProjection.visMinY}
+              x2={cursorM[0]} y2={canvasProjection.visMaxY}
+              stroke="#20635c" stroke-opacity="0.32"
+              stroke-width={canvasProjection.metersPerPx}
+              stroke-dasharray={`${canvasProjection.metersPerPx * 5} ${canvasProjection.metersPerPx * 4}`}
+            />
+            <line
+              x1={canvasProjection.visMinX} y1={cursorM[1]}
+              x2={canvasProjection.visMaxX} y2={cursorM[1]}
+              stroke="#20635c" stroke-opacity="0.32"
+              stroke-width={canvasProjection.metersPerPx}
+              stroke-dasharray={`${canvasProjection.metersPerPx * 5} ${canvasProjection.metersPerPx * 4}`}
+            />
           {/if}
-
-          <!-- Top X-axis metric ruler -->
-          <rect x={view.x} y={view.y} width={view.w} height={rulerGuide.bar} fill="#f4f6f4" fill-opacity="0.94" />
-          <line x1={view.x} y1={view.y + rulerGuide.bar} x2={view.x + view.w} y2={view.y + rulerGuide.bar} stroke="#c8d5d8" stroke-width={rulerGuide.bar * 0.04} />
-          {#each rulerGuide.xTicks as tx (tx)}
-            {#if tx >= view.x + rulerGuide.bar * 1.1 && tx <= view.x + view.w}
-              <line x1={tx} y1={view.y + rulerGuide.bar * 0.62} x2={tx} y2={view.y + rulerGuide.bar} stroke={tx === 0 ? '#20635c' : '#83979f'} stroke-width={rulerGuide.bar * (tx === 0 ? 0.06 : 0.035)} />
-              <text x={tx + rulerGuide.bar * 0.1} y={view.y + rulerGuide.bar * 0.48} font-size={rulerGuide.font} font-weight={tx === 0 ? '700' : '500'} font-family="ui-monospace, monospace" fill={tx === 0 ? '#20635c' : '#536972'}>
-                {tx}
-              </text>
-            {/if}
-          {/each}
-
-          <!-- Left Y-axis metric ruler -->
-          <rect x={view.x} y={view.y + rulerGuide.bar} width={rulerGuide.bar} height={view.h - rulerGuide.bar} fill="#f4f6f4" fill-opacity="0.94" />
-          <line x1={view.x + rulerGuide.bar} y1={view.y} x2={view.x + rulerGuide.bar} y2={view.y + view.h} stroke="#c8d5d8" stroke-width={rulerGuide.bar * 0.04} />
-          {#each rulerGuide.yTicks as ty (ty)}
-            {#if ty >= view.y + rulerGuide.bar * 1.1 && ty <= view.y + view.h}
-              <line x1={view.x + rulerGuide.bar * 0.62} y1={ty} x2={view.x + rulerGuide.bar} y2={ty} stroke={ty === 0 ? '#20635c' : '#83979f'} stroke-width={rulerGuide.bar * (ty === 0 ? 0.06 : 0.035)} />
-              <text
-                x={view.x + rulerGuide.bar * 0.45}
-                y={ty - rulerGuide.bar * 0.1}
-                text-anchor="end"
-                font-size={rulerGuide.font}
-                font-weight={ty === 0 ? '700' : '500'}
-                font-family="ui-monospace, monospace"
-                fill={ty === 0 ? '#20635c' : '#536972'}
-                transform={`rotate(-90 ${(view.x + rulerGuide.bar * 0.45).toFixed(3)} ${(ty - rulerGuide.bar * 0.1).toFixed(3)})`}
-              >
-                {ty}
-              </text>
-            {/if}
-          {/each}
-
-          <!-- Live cursor coordinate badges on X & Y rulers -->
-          {#if cursorM}
-            <g>
-              <rect x={cursorM[0] - rulerGuide.bar * 0.9} y={view.y + rulerGuide.bar * 0.08} width={rulerGuide.bar * 1.8} height={rulerGuide.bar * 0.84} rx={rulerGuide.bar * 0.18} fill="#20635c" />
-              <text x={cursorM[0]} y={view.y + rulerGuide.bar * 0.52} text-anchor="middle" dominant-baseline="middle" font-size={rulerGuide.font * 0.92} font-weight="700" font-family="ui-monospace, monospace" fill="#ffffff">
-                {cursorM[0].toFixed(1)}
-              </text>
-              <rect x={view.x + rulerGuide.bar * 0.08} y={cursorM[1] - rulerGuide.bar * 0.42} width={rulerGuide.bar * 0.84} height={rulerGuide.bar * 0.84} rx={rulerGuide.bar * 0.16} fill="#20635c" />
-              <text x={view.x + rulerGuide.bar * 0.5} y={cursorM[1] + rulerGuide.bar * 0.02} text-anchor="middle" dominant-baseline="middle" font-size={rulerGuide.font * 0.78} font-weight="700" font-family="ui-monospace, monospace" fill="#ffffff">
-                {cursorM[1].toFixed(1)}
-              </text>
-            </g>
-          {/if}
-
-          <!-- Corner X/Y axis label box -->
-          <rect x={view.x} y={view.y} width={rulerGuide.bar} height={rulerGuide.bar} fill="#e6eeed" stroke="#c8d5d8" stroke-width={rulerGuide.bar * 0.04} />
-          <text x={view.x + rulerGuide.bar * 0.5} y={view.y + rulerGuide.bar * 0.54} text-anchor="middle" dominant-baseline="middle" font-size={rulerGuide.font * 0.78} font-weight="700" font-family="ui-monospace, monospace" fill="#20635c">
-            X/Y
-          </text>
         </g>
       </svg>
+
+      <!-- Crisp screen-space metric rulers pinned to top and left canvas edges -->
+      {#if canvasProjection.ready}
+        <div class="fp-ruler-top" aria-hidden="true">
+          {#each rulerGuide.xTicks as tick (tick.value)}
+            <div class="fp-ruler-tick-x" class:origin={tick.value === 0} style={`left:${tick.px.toFixed(1)}px`}>
+              <span class="fp-ruler-label-x">{tick.label}</span>
+            </div>
+          {/each}
+          {#if cursorM && rulerGuide.cursorPx && rulerGuide.cursorPx[0] >= RULER_PX && rulerGuide.cursorPx[0] <= canvasSize.w}
+            <div class="fp-ruler-badge-x" style={`left:${rulerGuide.cursorPx[0].toFixed(1)}px`}>
+              {cursorM[0].toFixed(2)}
+            </div>
+          {/if}
+        </div>
+
+        <div class="fp-ruler-left" aria-hidden="true">
+          {#each rulerGuide.yTicks as tick (tick.value)}
+            <div class="fp-ruler-tick-y" class:origin={tick.value === 0} style={`top:${tick.py.toFixed(1)}px`}>
+              <span class="fp-ruler-label-y">{tick.label}</span>
+            </div>
+          {/each}
+          {#if cursorM && rulerGuide.cursorPx && rulerGuide.cursorPx[1] >= RULER_PX && rulerGuide.cursorPx[1] <= canvasSize.h}
+            <div class="fp-ruler-badge-y" style={`top:${rulerGuide.cursorPx[1].toFixed(1)}px`}>
+              {cursorM[1].toFixed(2)}
+            </div>
+          {/if}
+        </div>
+
+        <div class="fp-ruler-corner" aria-hidden="true">X/Y</div>
+      {/if}
 
       <div class="fp-canvas-hud-bl">
         {#if cursorM}
           <span class="mono">X {cursorM[0].toFixed(2)} m · Y {cursorM[1].toFixed(2)} m</span>
         {/if}
         <span class="muted">· Wheel to zoom · Drag background to pan</span>
+      </div>
+
+      <div class="fp-zoom-controls">
+        <button type="button" title="Zoom in" onclick={() => { view = { x: view.x + view.w * 0.1, y: view.y + view.h * 0.1, w: Math.max(0.5, view.w * 0.8), h: Math.max(0.4, view.h * 0.8) }; }}>+</button>
+        <button type="button" title="Zoom out" onclick={() => { view = { x: view.x - view.w * 0.125, y: view.y - view.h * 0.125, w: Math.min(120, view.w * 1.25), h: Math.min(90, view.h * 1.25) }; }}>−</button>
+        <button type="button" title="Fit to level" onclick={fitLevel}>Fit</button>
       </div>
     </div>
 
@@ -1788,39 +2056,45 @@
         {@const wLen = distanceM(selectedWall.a, selectedWall.b)}
         <div class="fp-insp-head">
           <h4>Wall</h4>
-          <button type="button" class="danger fp-btn-xs" onclick={deleteSelected}>Delete wall</button>
+          <div class="fp-inline-row">
+            <button type="button" class="light fp-btn-xs" onclick={duplicateSelected} title="Duplicate (Ctrl+D)">Duplicate</button>
+            <button type="button" class="danger fp-btn-xs" onclick={deleteSelected}>Delete</button>
+          </div>
+        </div>
+        <div class="fp-inline-row">
+          <button type="button" class="light fp-btn-xs" onclick={() => splitWallAtMidpoint(selectedWall)} disabled={wLen < 0.04}>Split wall in half</button>
         </div>
         <label>
           Exact length (m)
           <input
             type="number"
-            step="0.05"
-            min="0.1"
+            step="0.01"
+            min="0.01"
             value={roundM(wLen, 0.01)}
             onchange={e => updateWallLength(selectedWall, e.currentTarget.value)}
           />
         </label>
         <div class="fp-grid-2">
           <label>Start X (m)
-            <input type="number" step="0.05" value={roundM(selectedWall.a[0], 0.01)} onchange={e => {
+            <input type="number" step="0.01" value={roundM(selectedWall.a[0], 0.01)} onchange={e => {
               const v = Number(e.currentTarget.value);
               if (Number.isFinite(v)) { pushUndo(); selectedWall.a = [v, selectedWall.a[1]]; draft.walls = [...draft.walls]; }
             }} />
           </label>
           <label>Start Y (m)
-            <input type="number" step="0.05" value={roundM(selectedWall.a[1], 0.01)} onchange={e => {
+            <input type="number" step="0.01" value={roundM(selectedWall.a[1], 0.01)} onchange={e => {
               const v = Number(e.currentTarget.value);
               if (Number.isFinite(v)) { pushUndo(); selectedWall.a = [selectedWall.a[0], v]; draft.walls = [...draft.walls]; }
             }} />
           </label>
           <label>End X (m)
-            <input type="number" step="0.05" value={roundM(selectedWall.b[0], 0.01)} onchange={e => {
+            <input type="number" step="0.01" value={roundM(selectedWall.b[0], 0.01)} onchange={e => {
               const v = Number(e.currentTarget.value);
               if (Number.isFinite(v)) { pushUndo(); selectedWall.b = [v, selectedWall.b[1]]; draft.walls = [...draft.walls]; }
             }} />
           </label>
           <label>End Y (m)
-            <input type="number" step="0.05" value={roundM(selectedWall.b[1], 0.01)} onchange={e => {
+            <input type="number" step="0.01" value={roundM(selectedWall.b[1], 0.01)} onchange={e => {
               const v = Number(e.currentTarget.value);
               if (Number.isFinite(v)) { pushUndo(); selectedWall.b = [selectedWall.b[0], v]; draft.walls = [...draft.walls]; }
             }} />
@@ -1829,7 +2103,7 @@
         <div class="fp-grid-2">
           <label>
             Thickness (m)
-            <input type="number" step="0.02" min="0.04" max="1" bind:value={selectedWall.thickness_m} oninput={() => { draft.walls = [...draft.walls]; dirty = true; }} />
+            <input type="number" step="0.01" min="0.01" max="2" bind:value={selectedWall.thickness_m} oninput={() => { draft.walls = [...draft.walls]; dirty = true; }} />
           </label>
           <label>
             Kind
@@ -1862,10 +2136,10 @@
             </div>
             <div class="fp-grid-2">
               <label>Offset (m)
-                <input type="number" step="0.05" min="0" bind:value={op.offset_m} oninput={() => { draft.walls = [...draft.walls]; dirty = true; }} />
+                <input type="number" step="0.01" min="0" bind:value={op.offset_m} oninput={() => { draft.walls = [...draft.walls]; dirty = true; }} />
               </label>
               <label>Width (m)
-                <input type="number" step="0.05" min="0.3" bind:value={op.width_m} oninput={() => { draft.walls = [...draft.walls]; dirty = true; }} />
+                <input type="number" step="0.01" min="0.01" bind:value={op.width_m} oninput={() => { draft.walls = [...draft.walls]; dirty = true; }} />
               </label>
             </div>
             {#if op.kind === 'door'}
@@ -1885,7 +2159,10 @@
         {@const zb = zoneBounds(selectedZone)}
         <div class="fp-insp-head">
           <h4>Zone</h4>
-          <button type="button" class="danger fp-btn-xs" onclick={deleteSelected}>Delete zone</button>
+          <div class="fp-inline-row">
+            <button type="button" class="light fp-btn-xs" onclick={duplicateSelected} title="Duplicate (Ctrl+D)">Duplicate</button>
+            <button type="button" class="danger fp-btn-xs" onclick={deleteSelected}>Delete</button>
+          </div>
         </div>
         <div class="fp-path-preview mono">{resolved?.dotted ?? selectedZone.slug}</div>
         <label>
@@ -1921,10 +2198,10 @@
         {#if isAxisAlignedRect(selectedZone.polygon)}
           <div class="fp-grid-2">
             <label>Width (m)
-              <input type="number" step="0.1" min="0.2" value={zb.width} onchange={e => resizeRectZone(selectedZone, Number(e.currentTarget.value), zb.height)} />
+              <input type="number" step="0.01" min="0.01" value={zb.width} onchange={e => resizeRectZone(selectedZone, Number(e.currentTarget.value), zb.height)} />
             </label>
             <label>Depth (m)
-              <input type="number" step="0.1" min="0.2" value={zb.height} onchange={e => resizeRectZone(selectedZone, zb.width, Number(e.currentTarget.value))} />
+              <input type="number" step="0.01" min="0.01" value={zb.height} onchange={e => resizeRectZone(selectedZone, zb.width, Number(e.currentTarget.value))} />
             </label>
           </div>
         {/if}
@@ -1943,24 +2220,36 @@
       {:else if selectedFixture}
         <div class="fp-insp-head">
           <h4>Fixture</h4>
-          <button type="button" class="danger fp-btn-xs" onclick={deleteSelected}>Delete fixture</button>
+          <div class="fp-inline-row">
+            <button type="button" class="light fp-btn-xs" onclick={duplicateSelected} title="Duplicate (Ctrl+D)">Duplicate</button>
+            <button type="button" class="danger fp-btn-xs" onclick={deleteSelected}>Delete</button>
+          </div>
         </div>
         <label>Label
           <input type="text" bind:value={selectedFixture.label} oninput={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }} />
         </label>
         <label>Kind
           <select bind:value={selectedFixture.kind} onchange={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }}>
-            {#each FIXTURE_KINDS as fk}<option value={fk}>{fk}</option>{/each}
+            {#each FIXTURE_GROUPS as group (group.label)}
+              <optgroup label={group.label}>
+                {#each group.items as item (item.kind)}
+                  <option value={item.kind}>{item.label}</option>
+                {/each}
+              </optgroup>
+            {/each}
           </select>
         </label>
         <div class="fp-grid-2">
-          <label>X (m)<input type="number" step="0.1" bind:value={selectedFixture.x_m} oninput={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }} /></label>
-          <label>Y (m)<input type="number" step="0.1" bind:value={selectedFixture.y_m} oninput={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }} /></label>
-          <label>Width (m)<input type="number" step="0.1" min="0.1" bind:value={selectedFixture.width_m} oninput={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }} /></label>
-          <label>Height (m)<input type="number" step="0.1" min="0.1" bind:value={selectedFixture.height_m} oninput={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }} /></label>
+          <label>X (m)<input type="number" step="0.01" bind:value={selectedFixture.x_m} oninput={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }} /></label>
+          <label>Y (m)<input type="number" step="0.01" bind:value={selectedFixture.y_m} oninput={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }} /></label>
+          <label>Width (m)<input type="number" step="0.01" min="0.01" bind:value={selectedFixture.width_m} oninput={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }} /></label>
+          <label>Height (m)<input type="number" step="0.01" min="0.01" bind:value={selectedFixture.height_m} oninput={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }} /></label>
         </div>
         <label>Rotation (°)
-          <input type="number" step="15" bind:value={selectedFixture.rotation_deg} oninput={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }} />
+          <div class="fp-inline-row">
+            <input type="number" step="15" bind:value={selectedFixture.rotation_deg} oninput={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }} />
+            <button type="button" class="light fp-btn-sm" onclick={() => rotateSelectedFixture(90)} title="Rotate 90° (R)">↻ 90°</button>
+          </div>
         </label>
         {#if selectedFixture.kind === 'stairs'}
           <label>Connects to level
@@ -1988,17 +2277,17 @@
         </label>
         <div class="fp-grid-2">
           <label>Site X (m)
-            <input type="number" step="0.5" bind:value={selectedBuilding.origin_m[0]} oninput={() => { draft.buildings = [...draft.buildings]; dirty = true; }} />
+            <input type="number" step="0.01" bind:value={selectedBuilding.origin_m[0]} oninput={() => { draft.buildings = [...draft.buildings]; dirty = true; }} />
           </label>
           <label>Site Y (m)
-            <input type="number" step="0.5" bind:value={selectedBuilding.origin_m[1]} oninput={() => { draft.buildings = [...draft.buildings]; dirty = true; }} />
+            <input type="number" step="0.01" bind:value={selectedBuilding.origin_m[1]} oninput={() => { draft.buildings = [...draft.buildings]; dirty = true; }} />
           </label>
           {#if isAxisAlignedRect(selectedBuilding.footprint)}
             <label>Footprint W (m)
-              <input type="number" step="0.5" min="1" value={roundM(bb.width, 0.05)} onchange={e => resizeBuildingFootprint(selectedBuilding, Number(e.currentTarget.value), bb.height)} />
+              <input type="number" step="0.01" min="0.01" value={roundM(bb.width, 0.01)} onchange={e => resizeBuildingFootprint(selectedBuilding, Number(e.currentTarget.value), bb.height)} />
             </label>
             <label>Footprint D (m)
-              <input type="number" step="0.5" min="1" value={roundM(bb.height, 0.05)} onchange={e => resizeBuildingFootprint(selectedBuilding, bb.width, Number(e.currentTarget.value))} />
+              <input type="number" step="0.01" min="0.01" value={roundM(bb.height, 0.01)} onchange={e => resizeBuildingFootprint(selectedBuilding, bb.width, Number(e.currentTarget.value))} />
             </label>
           {/if}
         </div>
@@ -2041,16 +2330,16 @@
         </p>
         <div class="fp-grid-2">
           <label>Left X (m)
-            <input type="number" step="0.25" value={roundM(lb.minX, 0.05)} onchange={e => setLevelFootprintRect(selectedLevelFootprint, Number(e.currentTarget.value), lb.minY, lb.width, lb.height)} />
+            <input type="number" step="0.01" value={roundM(lb.minX, 0.01)} onchange={e => setLevelFootprintRect(selectedLevelFootprint, Number(e.currentTarget.value), lb.minY, lb.width, lb.height)} />
           </label>
           <label>Top Y (m)
-            <input type="number" step="0.25" value={roundM(lb.minY, 0.05)} onchange={e => setLevelFootprintRect(selectedLevelFootprint, lb.minX, Number(e.currentTarget.value), lb.width, lb.height)} />
+            <input type="number" step="0.01" value={roundM(lb.minY, 0.01)} onchange={e => setLevelFootprintRect(selectedLevelFootprint, lb.minX, Number(e.currentTarget.value), lb.width, lb.height)} />
           </label>
           <label>Width (m)
-            <input type="number" step="0.25" min="1" value={lb.width} onchange={e => setLevelFootprintRect(selectedLevelFootprint, lb.minX, lb.minY, Number(e.currentTarget.value), lb.height)} />
+            <input type="number" step="0.01" min="0.01" value={lb.width} onchange={e => setLevelFootprintRect(selectedLevelFootprint, lb.minX, lb.minY, Number(e.currentTarget.value), lb.height)} />
           </label>
           <label>Depth (m)
-            <input type="number" step="0.25" min="1" value={lb.height} onchange={e => setLevelFootprintRect(selectedLevelFootprint, lb.minX, lb.minY, lb.width, Number(e.currentTarget.value))} />
+            <input type="number" step="0.01" min="0.01" value={lb.height} onchange={e => setLevelFootprintRect(selectedLevelFootprint, lb.minX, lb.minY, lb.width, Number(e.currentTarget.value))} />
           </label>
         </div>
         <p class="muted fp-hint">Tip: typing Width/Depth snaps to a clean rectangle; or drag any corner / click <strong>+</strong> midpoints for a custom polygon (right-click corner to remove).</p>
@@ -2107,7 +2396,7 @@
             <p class="muted fp-hint">1st floor = ground level, 2nd floor = one above.</p>
           {/if}
           <label>Elevation (m)
-            <input type="number" step="0.1" bind:value={activeLevel.elevation_m} oninput={() => { draft.levels = [...draft.levels]; dirty = true; }} />
+            <input type="number" step="0.01" bind:value={activeLevel.elevation_m} oninput={() => { draft.levels = [...draft.levels]; dirty = true; }} />
           </label>
           <label>Path prefix (dot-separated)
             <input
@@ -2142,8 +2431,8 @@
           <input type="text" bind:value={draft.name} oninput={() => { dirty = true; }} />
         </label>
         <div class="fp-grid-3">
-          <label>W (m)<input type="number" step="1" min="2" bind:value={draft.site.width_m} oninput={() => { dirty = true; }} /></label>
-          <label>H (m)<input type="number" step="1" min="2" bind:value={draft.site.height_m} oninput={() => { dirty = true; }} /></label>
+          <label>W (m)<input type="number" step="0.01" min="0.01" bind:value={draft.site.width_m} oninput={() => { dirty = true; }} /></label>
+          <label>H (m)<input type="number" step="0.01" min="0.01" bind:value={draft.site.height_m} oninput={() => { dirty = true; }} /></label>
           <label>North °<input type="number" step="5" bind:value={draft.site.north_deg} oninput={() => { dirty = true; }} /></label>
         </div>
 

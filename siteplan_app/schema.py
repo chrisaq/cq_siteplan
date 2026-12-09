@@ -87,7 +87,7 @@ class Wall(BaseModel):
     level_id: str = Field(min_length=1, max_length=120)
     a: Point2D
     b: Point2D
-    thickness_m: float = Field(default=0.14, gt=0.01, le=2.0)
+    thickness_m: float = Field(default=0.14, ge=0.01, le=2.0)
     kind: Literal["exterior", "interior", "fence", "retaining"] = "interior"
     openings: list[Opening] = Field(default_factory=list, max_length=64)
 
@@ -110,7 +110,15 @@ class Zone(BaseModel):
 class Fixture(BaseModel):
     id: str = Field(min_length=1, max_length=120)
     level_id: str = Field(min_length=1, max_length=120)
-    kind: Literal["stairs", "table", "desk", "rack", "shelf", "cabinet", "bed", "counter", "tree", "panel"]
+    kind: Literal[
+        "stairs", "fireplace", "pillar",
+        "sofa", "armchair", "tv", "table", "bed", "wardrobe",
+        "counter", "stove", "sink", "fridge", "dishwasher", "washer",
+        "toilet", "shower", "bathtub", "vanity",
+        "desk", "shelf", "cabinet",
+        "rack", "panel", "heater", "charger",
+        "car", "tree", "grill", "pool",
+    ]
     label: str = Field(default="", max_length=120)
     x_m: float
     y_m: float

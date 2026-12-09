@@ -92,7 +92,8 @@ h1, h2, h3, h4, h5, p { margin: 0; }
 .fp-bld-pill:hover rect { fill: #20635c; }
 .fp-roof-silhouette:hover polygon { fill: #dce6e9; stroke: #20635c; }
 .fp-canvas-hud-bl { position: absolute; bottom: 12px; left: 12px; display: flex; align-items: center; gap: 12px; background: rgba(255, 255, 255, 0.9); border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; font-size: 11.5px; pointer-events: none; }
-.fp-zoom-controls { position: absolute; bottom: 12px; right: 12px; display: flex; gap: 4px; background: rgba(255, 255, 255, 0.92); border: 1px solid var(--border); border-radius: 8px; padding: 3px; }
+.fp-zoom-controls { position: absolute; bottom: 12px; right: 12px; z-index: 5; display: flex; gap: 4px; background: rgba(255, 255, 255, 0.92); border: 1px solid var(--border); border-radius: 8px; padding: 3px; }
+.fp-import-summary { margin-bottom: 0; }
 .fp-zoom-controls button { border: none; background: transparent; color: #243b44; font-weight: 700; font-size: 13px; min-width: 28px; height: 28px; padding: 0 7px; border-radius: 5px; }
 .fp-zoom-controls button:hover { background: #e8f0f2; }
 
@@ -107,6 +108,22 @@ h1, h2, h3, h4, h5, p { margin: 0; }
 .fp-inline-ctl { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: #364e57; }
 .fp-inline-ctl select { padding: 4px 6px; font-size: 12px; }
 .fp-editor-canvas-wrap { position: relative; background: #fafaf6; overflow: hidden; }
+.fp-editor-canvas-wrap .fp-canvas-hud-bl { left: 34px; }
+.fp-ruler-top { position: absolute; top: 0; left: 0; right: 0; height: 24px; background: rgba(244, 246, 244, 0.95); border-bottom: 1px solid #c8d5d8; pointer-events: none; z-index: 4; overflow: hidden; }
+.fp-ruler-left { position: absolute; top: 0; left: 0; bottom: 0; width: 24px; background: rgba(244, 246, 244, 0.95); border-right: 1px solid #c8d5d8; pointer-events: none; z-index: 4; overflow: hidden; }
+.fp-ruler-corner { position: absolute; top: 0; left: 0; width: 24px; height: 24px; background: #e6eeed; border-right: 1px solid #c8d5d8; border-bottom: 1px solid #c8d5d8; color: #20635c; font: 700 9.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace; display: grid; place-items: center; pointer-events: none; z-index: 6; }
+.fp-ruler-tick-x { position: absolute; top: 0; bottom: 0; transform: translateX(-0.5px); }
+.fp-ruler-tick-x::after { content: ''; position: absolute; left: 0; bottom: 0; width: 1px; height: 7px; background: #83979f; }
+.fp-ruler-tick-x.origin::after { width: 1.5px; height: 10px; background: #20635c; }
+.fp-ruler-label-x { position: absolute; top: 2px; left: 3px; font: 500 10px/1 ui-monospace, SFMono-Regular, Menlo, monospace; color: #536972; white-space: nowrap; }
+.fp-ruler-tick-x.origin .fp-ruler-label-x { font-weight: 700; color: #20635c; }
+.fp-ruler-tick-y { position: absolute; left: 0; right: 0; transform: translateY(-0.5px); }
+.fp-ruler-tick-y::after { content: ''; position: absolute; top: 0; right: 0; height: 1px; width: 7px; background: #83979f; }
+.fp-ruler-tick-y.origin::after { height: 1.5px; width: 10px; background: #20635c; }
+.fp-ruler-label-y { position: absolute; left: 2px; top: 3px; font: 500 10px/1 ui-monospace, SFMono-Regular, Menlo, monospace; color: #536972; white-space: nowrap; writing-mode: vertical-rl; transform: rotate(180deg); }
+.fp-ruler-tick-y.origin .fp-ruler-label-y { font-weight: 700; color: #20635c; }
+.fp-ruler-badge-x { position: absolute; top: 2px; transform: translateX(-50%); background: #20635c; color: #ffffff; font: 700 11px/19px ui-monospace, SFMono-Regular, Menlo, monospace; padding: 0 6px; height: 19px; border-radius: 4px; white-space: nowrap; z-index: 5; box-shadow: 0 1px 2px rgba(20, 40, 47, 0.22); }
+.fp-ruler-badge-y { position: absolute; left: 2px; transform: translateY(-50%) rotate(180deg); writing-mode: vertical-rl; background: #20635c; color: #ffffff; font: 700 11px/19px ui-monospace, SFMono-Regular, Menlo, monospace; padding: 6px 0; width: 19px; border-radius: 4px; white-space: nowrap; z-index: 5; box-shadow: 0 1px 2px rgba(20, 40, 47, 0.22); }
 .fp-selectable { cursor: pointer; }
 .fp-handle { cursor: move; }
 .fp-mid-handle { cursor: copy; }

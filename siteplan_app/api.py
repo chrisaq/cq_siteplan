@@ -12,7 +12,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import store
+from . import importers, store
 from .schema import PlanEnvelope, PlanSummary, RevisionSummary, SitePlan
 
 COOKIE = "siteplan_session"
@@ -28,6 +28,12 @@ class LoginInput(BaseModel):
 
 class SessionInfo(BaseModel):
     role: str
+
+
+class ImportResponse(BaseModel):
+    plan: SitePlan
+    warnings: list[str]
+    stats: dict[str, int]
 
 
 def _admin_token() -> str:
@@ -248,6 +254,29 @@ def restore_plan(plan_id: str, revision: int, actor: str = Depends(require_admin
     if not restored:
         raise HTTPException(404, f"Revision {revision} not found for plan {plan_id!r}")
     return restored
+
+
+@app.post("/api/v1/import")
+async def import_floor_plan(
+    request: Request,
+    filename: str = Query(..., min_length=1, max_length=255),
+    unit: str = Query("m"),
+    px_per_meter: float = Query(100.0, gt=0, le=10000),
+    name: str | None = Query(None, max_length=160),
+    _: str = Depends(require_admin),
+) -> ImportResponse:
+    body = await request.body()
+    try:
+        result = importers.import_plan_bytes(
+            body,
+            filename=filename,
+            unit=unit,
+            px_per_meter=px_per_meter,
+            name=name,
+        )
+        return ImportResponse(plan=result.plan, warnings=result.warnings, stats=result.stats)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 def _mount_web() -> None:

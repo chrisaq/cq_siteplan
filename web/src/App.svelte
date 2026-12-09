@@ -34,6 +34,7 @@
   let history = $state<RevisionSummary[]>([]);
   let showHistory = $state(false);
   let mode = $state<'preview' | 'edit'>('preview');
+  let editorSessionKey = $state(0);
   let error = $state('');
   let notice = $state('');
 
@@ -44,6 +45,12 @@
   let newPlanTemplate = $state<'sample' | 'blank' | 'import'>('sample');
   let newPlanDefault = $state(true);
   let importedPlan = $state<SitePlan | null>(null);
+  let importFile = $state<File | null>(null);
+  let importUnit = $state<'m' | 'cm' | 'mm' | 'in' | 'ft'>('m');
+  let importPxPerMeter = $state(100);
+  let importStats = $state<Record<string, number> | null>(null);
+  let importWarnings = $state<string[]>([]);
+  let importBusy = $state(false);
 
   // Delete confirmation
   let confirmDelete = $state(false);
@@ -187,7 +194,7 @@
     if (!slug) { error = 'Enter a plan slug (e.g. home or cabin).'; return; }
     let created: SitePlan;
     if (newPlanTemplate === 'import') {
-      if (!importedPlan) { error = 'Choose a siteplan.v1.json file to import.'; return; }
+      if (!importedPlan) { error = 'Choose a floor plan file (.json, .sh3d, .dxf, or .svg) to import.'; return; }
       created = structuredClone($state.snapshot(importedPlan));
     } else {
       created = newPlanTemplate === 'sample' ? createSampleSitePlan() : createBlankSitePlan();
@@ -199,8 +206,16 @@
       const saved = await api<PlanEnvelope>(`/plans/${encodeURIComponent(slug)}${qs}`, 'PUT', created);
       showNewModal = false;
       importedPlan = null;
+      importFile = null;
+      importStats = null;
+      importWarnings = [];
       await loadPlans(saved.id);
-      mode = newPlanTemplate === 'blank' ? 'edit' : 'preview';
+      if (newPlanTemplate === 'blank') {
+        editorSessionKey += 1;
+        mode = 'edit';
+      } else {
+        mode = 'preview';
+      }
       notice = `Created plan "${saved.name}" (${saved.id}).`;
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to create plan';
@@ -214,8 +229,12 @@
     error = '';
     const saved = await api<PlanEnvelope>(`/plans/${encodeURIComponent(activeId)}`, 'PUT', nextPlan);
     activeEnvelope = saved;
-    await loadPlans(saved.id);
-    mode = 'preview';
+    const [list, hist] = await Promise.all([
+      api<PlanSummary[]>('/plans'),
+      api<RevisionSummary[]>('/plans/' + encodeURIComponent(saved.id) + '/history'),
+    ]);
+    plans = list;
+    history = hist;
     notice = `Saved ${saved.name} (rev ${saved.revision}).`;
   }
 
@@ -250,6 +269,7 @@
     error = '';
     const restored = await api<PlanEnvelope>(`/plans/${encodeURIComponent(activeId)}/restore/${rev}`, 'POST');
     activeEnvelope = restored;
+    editorSessionKey += 1;
     await loadPlans(activeId);
     showHistory = false;
     notice = `Restored revision ${rev} as revision ${restored.revision}.`;
@@ -282,20 +302,71 @@
     URL.revokeObjectURL(url);
   }
 
+  async function parseImportFile(file: File) {
+    error = '';
+    importStats = null;
+    importWarnings = [];
+    importedPlan = null;
+    const ext = file.name.includes('.') ? file.name.split('.').pop()!.toLowerCase() : '';
+    if (ext === 'json') {
+      try {
+        const parsed = JSON.parse(await file.text()) as SitePlan;
+        const errs = validateSitePlan(parsed);
+        if (errs.length) throw new Error(errs[0]);
+        importedPlan = parsed;
+        if (parsed.name) newPlanName = parsed.name;
+        importStats = {
+          levels: parsed.levels.filter(l => l.building_id).length,
+          walls: parsed.walls.length,
+          zones: parsed.zones.length,
+          fixtures: parsed.fixtures.length,
+        };
+      } catch (err) {
+        error = err instanceof Error ? err.message : 'Invalid siteplan.v1 JSON';
+      }
+      return;
+    }
+
+    importBusy = true;
+    try {
+      const qs = new URLSearchParams({
+        filename: file.name,
+        unit: importUnit,
+        px_per_meter: String(importPxPerMeter || 100),
+      });
+      if (newPlanName.trim()) qs.set('name', newPlanName.trim());
+      const res = await fetch('/api/v1/import?' + qs.toString(), {
+        method: 'POST',
+        headers: {
+          'X-Siteplan-Write': '1',
+          'Content-Type': 'application/octet-stream',
+        },
+        body: await file.arrayBuffer(),
+      });
+      if (!res.ok) {
+        const payload = await res.json().catch(() => null);
+        throw new Error(typeof payload?.detail === 'string' ? payload.detail : res.statusText);
+      }
+      const data = await res.json() as { plan: SitePlan; warnings: string[]; stats: Record<string, number> };
+      importedPlan = data.plan;
+      importStats = data.stats;
+      importWarnings = data.warnings;
+      if (data.plan.name && (!newPlanName.trim() || newPlanName === 'Home Property' || newPlanName === 'New Property')) {
+        newPlanName = data.plan.name;
+      }
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Failed to import floor plan file';
+    } finally {
+      importBusy = false;
+    }
+  }
+
   async function onImportFile(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     if (!file) return;
-    try {
-      const parsed = JSON.parse(await file.text()) as SitePlan;
-      const errs = validateSitePlan(parsed);
-      if (errs.length) throw new Error(errs[0]);
-      importedPlan = parsed;
-      if (parsed.name) newPlanName = parsed.name;
-      error = '';
-    } catch (err) {
-      error = err instanceof Error ? err.message : 'Invalid siteplan.v1 JSON';
-    }
+    importFile = file;
+    await parseImportFile(file);
   }
 
   function handlePreviewWheel(event: WheelEvent) {
@@ -356,7 +427,7 @@
 
       <div class="sp-plan-switcher">
         {#if plans.length > 0}
-          <select aria-label="Active property plan" value={activeId} onchange={e => void loadPlan(e.currentTarget.value)}>
+          <select aria-label="Active property plan" value={activeId} onchange={e => { editorSessionKey += 1; void loadPlan(e.currentTarget.value); }}>
             {#each plans as p (p.id)}
               <option value={p.id}>{p.name} ({p.id}){p.is_default ? ' ★ default' : ''}</option>
             {/each}
@@ -368,6 +439,9 @@
           newPlanDefault = plans.length === 0;
           newPlanTemplate = 'sample';
           importedPlan = null;
+          importFile = null;
+          importStats = null;
+          importWarnings = [];
           showNewModal = true;
         }}>+ New plan</button>
         {#if activeEnvelope && !activeEnvelope.is_default}
@@ -427,10 +501,11 @@
           </div>
         </section>
       {:else if mode === 'edit'}
-        {#key `${activeEnvelope?.id}:${activeEnvelope?.revision}`}
+        {#key `${activeEnvelope?.id}:${editorSessionKey}`}
           <FloorPlanEditor
             initialPlan={plan}
             initialLevelId={currentLevel?.id ?? plan.levels[0]?.id ?? null}
+            currentRevision={activeEnvelope?.revision ?? null}
             onSave={saveActivePlan}
             onDeletePlan={() => { confirmDelete = true; }}
             onCancel={() => { mode = 'preview'; }}
@@ -475,7 +550,7 @@
             </div>
 
             <div class="fp-toolbar-group">
-              <button type="button" class="primary fp-btn-sm" onclick={() => { mode = 'edit'; }}>Edit in CAD</button>
+              <button type="button" class="primary fp-btn-sm" onclick={() => { editorSessionKey += 1; mode = 'edit'; }}>Edit in CAD</button>
               <button type="button" class="light fp-btn-sm" onclick={exportJson}>Export JSON</button>
               <button type="button" class="light fp-btn-sm" onclick={exportSvg}>Export SVG</button>
               <button type="button" class="danger fp-btn-sm" onclick={() => { confirmDelete = true; }}>Delete plan</button>
@@ -550,13 +625,44 @@
             <select bind:value={newPlanTemplate}>
               <option value="sample">Sample House + Garage + Garden</option>
               <option value="blank">Blank property lot</option>
-              <option value="import">Import existing siteplan.v1.json</option>
+              <option value="import">Import file (.json, Sweet Home 3D .sh3d, .dxf, .svg)</option>
             </select>
           </label>
           {#if newPlanTemplate === 'import'}
-            <label>JSON file
-              <input type="file" accept="application/json,.json" onchange={onImportFile} required />
+            {@const importExt = importFile?.name.includes('.') ? importFile.name.split('.').pop()!.toLowerCase() : ''}
+            <label>Floor plan file
+              <input type="file" accept=".json,.sh3d,.xml,.dxf,.svg,application/json,image/svg+xml" onchange={onImportFile} required />
             </label>
+            {#if importExt === 'dxf'}
+              <label>DXF drawing unit
+                <select bind:value={importUnit} onchange={() => { if (importFile) void parseImportFile(importFile); }}>
+                  <option value="m">Meters (m)</option>
+                  <option value="cm">Centimeters (cm)</option>
+                  <option value="mm">Millimeters (mm)</option>
+                  <option value="ft">Feet (ft)</option>
+                  <option value="in">Inches (in)</option>
+                </select>
+              </label>
+            {:else if importExt === 'svg'}
+              <label>SVG scale (pixels per meter)
+                <input type="number" min="1" max="10000" step="1" bind:value={importPxPerMeter} onchange={() => { if (importFile) void parseImportFile(importFile); }} />
+              </label>
+            {/if}
+            {#if importBusy}
+              <p class="muted fp-hint">Parsing floor plan file…</p>
+            {:else if importStats}
+              <div class="notice fp-import-summary">
+                Ready to import: <strong>{importStats.levels ?? 1}</strong> floor(s),
+                <strong>{importStats.walls ?? 0}</strong> wall(s),
+                <strong>{importStats.zones ?? 0}</strong> zone(s),
+                <strong>{importStats.fixtures ?? 0}</strong> fixture(s).
+              </div>
+            {/if}
+            {#if importWarnings.length > 0}
+              <div class="fp-val-list">
+                <ul>{#each importWarnings as w}<li>{w}</li>{/each}</ul>
+              </div>
+            {/if}
           {/if}
           <label class="fp-toggle">
             <input type="checkbox" bind:checked={newPlanDefault} /> Set as default plan (served at <span class="mono">/api/v1/plan</span>)
