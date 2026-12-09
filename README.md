@@ -109,26 +109,67 @@ Store device coordinates in your own app's database alongside your existing loca
 - `x_m`, `y_m` are in **level-local meters** (building-local for indoor levels, site-local for outdoor levels).
 - `z_m` (optional elevation in meters) orders co-located devices on shelves/racks top-to-bottom.
 - `mount` (optional): `floor`, `desk`, `shelf`, `rack`, `wall`, `ceiling`, `outdoor`.
-- Zone paths use dotted segments compatible with `chains-automation` ADR 0004 (e.g. `["House_ground", "livingroom", "media_bench"]`).
+- Zone paths use pure dotted segments compatible with `chains-automation` ADR 0004 (e.g. `["House", "1st", "livingroom", "media_bench"]`).
 
-### 3. Frontend: Shared Base Renderer + Custom Overlays
+### 3. Frontend: Shared Base Renderer & Composable Overlay Engine
 
-Sync the zero-dependency TypeScript core (`schema.ts`, `geometry.ts`, `svg.ts`, `siteplan.test.ts`) into your app's `src/siteplan/` directory:
+Sync the zero-dependency TypeScript core (`schema.ts`, `geometry.ts`, `overlays.ts`, `svg.ts`, `siteplan.test.ts`) into your app's `src/siteplan/` directory:
 
 ```sh
 ./scripts/sync-siteplan-core.sh
 ```
 
-Then render the architectural base map inside your own interactive `<svg>` and layer your app's reactive pins, controls, and filters on top in the exact same metric coordinate space:
+Then render the architectural base map inside your own interactive `<svg>`, passing declarative, data-driven `overlays` derived from your app's placed items and layer checkboxes:
 
 ```ts
 import { renderArchitecturalDefs, renderArchitecturalBaseSvg } from './siteplan/svg.ts';
+import { getHeatmapLegend, type SitePlanOverlay } from './siteplan/overlays.ts';
 import { clusterPlacedItems, localToSite, resolveOverlappingZones } from './siteplan/geometry.ts';
 
-// 1. Put <defs> in your SVG:
+// 1. Put <defs> in your SVG (includes architectural patterns, shadows, and heat-blur filter):
 const defsMarkup = renderArchitecturalDefs('myapp');
 
-// 2. Render the architectural base layer (lot, buildings, lower-roof hatches, rooms, walls, fixtures):
+// 2. Build declarative overlays from your app's live placed items & layer toggles:
+const overlays: SitePlanOverlay[] = [
+  {
+    kind: 'heatmap',
+    id: 'temperature',
+    palette: 'temperature',
+    min: 16,
+    max: 26,
+    samples: sensors.map(s => ({ level_id: s.level_id, x_m: s.x_m, y_m: s.y_m, value: s.tempC })),
+  },
+  {
+    kind: 'radius',
+    id: 'ap-living',
+    level_id: 'lvl:house-0',
+    x_m: 4.5,
+    y_m: 3.2,
+    radius_m: 9,
+    rings: [0.45, 0.78, 1.0],
+    color: '#2b8a9b',
+  },
+  {
+    kind: 'zone_badge',
+    id: 'presence-living',
+    zone_id: 'z-h0-living',
+    icon: 'person',
+    label: 'Motion',
+    color: '#dc2626',
+    pulse: true,
+  },
+  {
+    kind: 'link',
+    id: 'uplink-1',
+    from: { level_id: 'lvl:house-0', x_m: 10.4, y_m: 5.0, label: 'Core' },
+    to: { level_id: 'lvl:house-1', x_m: 9.0, y_m: 2.0, label: 'Office SW' },
+    color: '#1f5f8b',
+    label: '2.5G',
+  },
+];
+
+// 3. Render in deterministic architectural Z-order:
+//    footprint -> zone fills -> clipped heatmaps & radii -> fixtures & walls -> room labels -> links/badges/effects
 const baseMarkup = renderArchitecturalBaseSvg(plan, {
   defsPrefix: 'myapp',
   scope: 'overview',        // 'overview' or a building.id
@@ -137,18 +178,22 @@ const baseMarkup = renderArchitecturalBaseSvg(plan, {
   showDimensions: true,
   showZones: true,
   showOnionSkin: false,
-  zoneTints: { /* optional zoneId -> color, e.g. room temperature heatmap */ },
+  overlays,
 });
-
-// 3. Transform indoor pins to site coordinates when in 'overview' scope:
-const [siteX, siteY] = localToSite([sp.x_m, sp.y_m], building);
-
-// 4. Cluster co-located devices (shelves/racks) sorted top-to-bottom by z_m:
-const clusters = clusterPlacedItems(placedItems, 0.45);
-
-// 5. On click-to-place, detect all overlapping zones at (x_m, y_m):
-const candidates = resolveOverlappingZones(plan, levelId, xM, yM);
 ```
+
+#### Available Overlay Primitives (`siteplan/overlays.ts`)
+
+| Kind | Z-Order Slot | Use Cases |
+| --- | --- | --- |
+| `zone_tint` | Zone fill layer | Room status tinting, density shading |
+| `heatmap` | Under walls (clipped to floor footprint) | Smooth IDW temperature / humidity / signal / density fields |
+| `radius` | Under walls (optional footprint clip) | Wi-Fi AP coverage rings, active light glows, directional camera/PIR FOV cones (`fov_deg` + `heading_deg`) |
+| `link` | Above walls, below pins (view-space projected) | Network cables & uplinks (with automatic cross-floor `↑ 2nd floor` stubs), automation links |
+| `zone_badge` | Above walls, below pins | Room-centered icon badges (`person`, `motion`, `temp`, `humidity`, `wifi`, `box`, `light`, `camera`, `lock`, `alert`) with optional `pulse` |
+| `point_effect` | Above walls, below pins | Animated `pulse_ring` ripples, glows, or secondary glyphs at a placed item's `(x_m, y_m)` |
+
+All overlay SVG output uses pure SVG presentation attributes and CSS classes (`.sp-pulse`) with zero inline HTML `style="..."` attributes so strict CSP policies (`default-src 'self'`) remain satisfied. Add a lightweight `@keyframes sp-pulse` rule in your app stylesheet to animate pulsing badges and ripples.
 
 Clickable building pills and roof silhouettes in the base SVG carry `data-open-building="<building_id>"` so a single click handler on your `<svg>` can drill into any building.
 

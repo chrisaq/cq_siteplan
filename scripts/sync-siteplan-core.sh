@@ -9,7 +9,7 @@ for target in \
 do
   if [[ -d "$(dirname "$target")" ]]; then
     mkdir -p "$target"
-    cp "$SRC/schema.ts" "$SRC/geometry.ts" "$SRC/svg.ts" "$SRC/siteplan.test.ts" "$target/"
+    cp "$SRC/schema.ts" "$SRC/geometry.ts" "$SRC/overlays.ts" "$SRC/svg.ts" "$SRC/siteplan.test.ts" "$target/"
     echo "Synced siteplan core -> $target"
   fi
 done
