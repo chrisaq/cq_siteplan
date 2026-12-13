@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { comparePlans } from './changes.ts';
+  import Measurements from './components/Measurements.svelte';
   import FloorPlanEditor from './components/floorplan/FloorPlanEditor.svelte';
   import type { Point2D, SitePlan } from './siteplan/schema.ts';
   import {
@@ -27,6 +29,25 @@
   let token = $state('');
   let loginError = $state('');
   let busy = $state(false);
+
+  type Draft = {plan: SitePlan; etag: string; base_etag: string};
+  let draft = $state<Draft | null>(null);
+  let editor = $state<FloorPlanEditor>();
+  let consumers = $state<{name:string; plan_id:string; revision:number; checked_at:string; confirmed:number}[]>([]);
+  async function toggleConsumers() {
+    if (consumers.length) { consumers = []; return; }
+    try {
+      consumers = await api<typeof consumers>('/consumers');
+      if (!consumers.length) notice = 'No authenticated consumer checks recorded yet.';
+    } catch (e) { error = String(e); }
+  }
+  let comparison = $state('');
+  let priorPlan = $state<SitePlan|null>(null);
+  let loading = $state(false);
+
+  function canLeave() {
+    return !loading && !busy && (!editor || editor.canLeave());
+  }
 
   let plans = $state<PlanSummary[]>([]);
   let activeId = $state<string>('');
@@ -94,11 +115,12 @@
       showZones,
       showOnionSkin,
       defsPrefix: 'sp',
+      highlightedZoneId: new URLSearchParams(location.search).get('zone'),
     });
   });
 
-  async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
-    const headers: Record<string, string> = {};
+  async function api<T>(path: string, method = 'GET', body?: unknown, condition: Record<string,string> = {}): Promise<T> {
+    const headers: Record<string, string> = {...condition};
     if (method !== 'GET') headers['X-Siteplan-Write'] = '1';
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     const res = await fetch('/api/v1' + path, {
@@ -107,9 +129,14 @@
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (!res.ok) {
-      if (res.status === 401 && auth === 'signed-in') auth = 'signed-out';
+      if (res.status === 401 && auth === 'signed-in') {
+        if (editor) throw new Error('Session expired. Sign in in another tab, then retry. You can also download your work.');
+        auth = 'signed-out';
+      }
       const payload = await res.json().catch(() => null);
-      throw new Error(typeof payload?.detail === 'string' ? payload.detail : res.statusText);
+      const detail = payload?.detail;
+      throw new Error(Array.isArray(detail) ? detail.map(d => d.loc.join('.') + ' — ' + d.msg).join(', ') :
+        typeof detail === 'string' ? detail : res.statusText);
     }
     return res.json();
   }
@@ -150,18 +177,52 @@
       await loadPlan(targetId);
     } else {
       activeEnvelope = null;
+      draft = null;
       history = [];
     }
   }
 
   async function loadPlan(id: string) {
     error = '';
-    activeEnvelope = await api<PlanEnvelope>('/plans/' + encodeURIComponent(id));
+    const path = '/plans/' + encodeURIComponent(id);
+    const [published, pending, revisions] = await Promise.all([
+      api<PlanEnvelope>(path), api<Draft | null>(path + '/draft'), api<RevisionSummary[]>(path + '/history')
+    ]);
+    activeEnvelope = published;
+    draft = pending;
+    history = revisions;
+    priorPlan = null;
+    comparison = '';
+    editorSessionKey += 1;
     activeId = id;
     scope = 'overview';
     activeOrdinal = 0;
     activeLevelId = null;
-    history = await api<RevisionSummary[]>('/plans/' + encodeURIComponent(id) + '/history');
+    const url = new URL(location.href);
+    if (url.searchParams.get('plan') !== id) {
+      url.searchParams.delete('zone');
+      url.searchParams.delete('level');
+    }
+    url.searchParams.set('plan', id);
+    const zone = published.plan.zones.find(z => z.id === url.searchParams.get('zone'));
+    const level = published.plan.levels.find(l => l.id === (zone?.level_id ?? url.searchParams.get('level')));
+    notice = zone ? 'Opened ' + zone.name : '';
+    if (level) {
+      scope = level.building_id ?? 'overview';
+      activeLevelId = level.id;
+      activeOrdinal = level.ordinal;
+    }
+    window.history.replaceState(null, '', url);
+  }
+
+  async function switchPlan(select: HTMLSelectElement) {
+    const id = select.value;
+    select.value = activeId;
+    if (!canLeave()) return;
+    loading = true;
+    try { await loadPlan(id); mode = 'preview'; }
+    catch (e) { error = String(e); }
+    finally { loading = false; }
   }
 
   async function signIn(event: SubmitEvent) {
@@ -181,8 +242,13 @@
   }
 
   async function signOut() {
-    await api('/session', 'DELETE').catch(() => {});
+    if (!canLeave()) return;
+    try { await api('/session','DELETE'); }
+    catch (e) { error = String(e); return; }
+    mode = 'preview';
+    draft = null;
     auth = 'signed-out';
+    consumers = [];
     plans = [];
     activeEnvelope = null;
   }
@@ -192,6 +258,7 @@
     error = '';
     const slug = newPlanId.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
     if (!slug) { error = 'Enter a plan slug (e.g. home or cabin).'; return; }
+    if (!canLeave()) return;
     let created: SitePlan;
     if (newPlanTemplate === 'import') {
       if (!importedPlan) { error = 'Choose a floor plan file (.json, .sh3d, .dxf, or .svg) to import.'; return; }
@@ -203,7 +270,7 @@
     busy = true;
     try {
       const qs = newPlanDefault ? '?set_default=true' : '';
-      const saved = await api<PlanEnvelope>(`/plans/${encodeURIComponent(slug)}${qs}`, 'PUT', created);
+      const saved = await api<PlanEnvelope>(`/plans/${encodeURIComponent(slug)}${qs}`, 'PUT', created, {'If-None-Match':'*'});
       showNewModal = false;
       importedPlan = null;
       importFile = null;
@@ -224,34 +291,52 @@
     }
   }
 
-  async function saveActivePlan(nextPlan: SitePlan) {
-    if (!activeId) return;
+  async function saveActivePlan(nextPlan: SitePlan, publish: boolean) {
+    if (loading || busy) throw new Error('Wait for navigation to finish');
+    if (!activeEnvelope) throw new Error('No active plan');
+    const path = '/plans/' + encodeURIComponent(activeEnvelope.id);
     error = '';
-    const saved = await api<PlanEnvelope>(`/plans/${encodeURIComponent(activeId)}`, 'PUT', nextPlan);
+    draft = await api<Draft>(path + '/draft', 'PUT', nextPlan, {'If-Match': draft?.etag ?? activeEnvelope.etag});
+    notice = 'Draft saved. Connected applications still use the published revision.';
+    if (!publish || !window.confirm(comparePlans(activeEnvelope.plan, nextPlan) + '\n\nPublish to connected applications?')) return;
+    const saved = await api<PlanEnvelope>(path + '/publish', 'POST', undefined, {'If-Match': draft.etag});
+    draft = null;
     activeEnvelope = saved;
-    const [list, hist] = await Promise.all([
-      api<PlanSummary[]>('/plans'),
-      api<RevisionSummary[]>('/plans/' + encodeURIComponent(saved.id) + '/history'),
-    ]);
-    plans = list;
-    history = hist;
-    notice = `Saved ${saved.name} (rev ${saved.revision}).`;
+    comparison = '';
+    plans = plans.map(p => p.id === saved.id ? saved : p);
+    history = [saved, ...history].slice(0, 50);
+    notice = 'Published revision ' + saved.revision;
+  }
+
+  async function compareRevision(rev: number) {
+    if (!activeEnvelope) return;
+    const current = activeEnvelope;
+    try {
+      const prior = await api<SitePlan>('/plans/' + current.id + '/history/' + rev);
+      if (current !== activeEnvelope) return;
+      priorPlan = prior;
+      comparison = 'Restoring r' + rev + ' would make these changes\n' + comparePlans(current.plan, prior);
+    } catch (e) { error = String(e); }
   }
 
   async function makeDefault() {
     if (!activeId) return;
     error = '';
-    await api(`/plans/${encodeURIComponent(activeId)}/default`, 'POST');
-    await loadPlans(activeId);
-    notice = `"${activeEnvelope?.name}" is now the default plan.`;
+    if (!canLeave() || draft || !activeEnvelope) return;
+    loading = true;
+    try {
+      await api(`/plans/${encodeURIComponent(activeId)}/default`, 'POST', undefined, {'If-Match':activeEnvelope.etag});
+      await loadPlans(activeId);
+      notice = `"${activeEnvelope?.name}" is now the default plan.`;
+    } finally { loading = false; }
   }
 
   async function deleteActivePlan() {
-    if (!activeId) return;
+    if (!activeId || !canLeave()) return;
     busy = true;
     error = '';
     try {
-      await api(`/plans/${encodeURIComponent(activeId)}`, 'DELETE');
+      await api(`/plans/${encodeURIComponent(activeId)}`, 'DELETE', undefined, {'If-Match':activeEnvelope!.etag});
       confirmDelete = false;
       mode = 'preview';
       activeId = '';
@@ -267,23 +352,56 @@
   async function restoreRev(rev: number) {
     if (!activeId) return;
     error = '';
-    const restored = await api<PlanEnvelope>(`/plans/${encodeURIComponent(activeId)}/restore/${rev}`, 'POST');
-    activeEnvelope = restored;
-    editorSessionKey += 1;
-    await loadPlans(activeId);
-    showHistory = false;
-    notice = `Restored revision ${rev} as revision ${restored.revision}.`;
+    if (!canLeave() || draft || !window.confirm('Publish revision ' + rev + ' as a new revision?')) return;
+    loading = true;
+    try {
+      const restored = await api<PlanEnvelope>(`/plans/${encodeURIComponent(activeId)}/restore/${rev}`, 'POST', undefined, {'If-Match':activeEnvelope!.etag});
+      activeEnvelope = restored;
+      await loadPlans(activeId);
+      showHistory = false;
+      notice = `Restored revision ${rev} as revision ${restored.revision}.`;
+    } finally { loading = false; }
   }
 
-  function exportJson() {
-    if (!plan) return;
-    const blob = new Blob([JSON.stringify(plan, null, 2)], { type: 'application/json' });
+  async function discardDraft() {
+    if (!draft || !canLeave() || !window.confirm('Permanently discard this saved draft?')) return;
+    loading = true;
+    try {
+      await api('/plans/' + activeId + '/draft', 'DELETE', undefined, {'If-Match':draft.etag});
+      draft = null;
+      notice = 'Draft discarded.';
+      await loadPlan(activeId);
+    } catch (e) { error = String(e); }
+    finally { loading = false; }
+  }
+
+  function exportJson(data: SitePlan | null = plan) {
+    if (!data) return;
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `${activeId || 'siteplan'}.siteplan.v1.json`;
     a.click();
     URL.revokeObjectURL(url);
+  }
+
+  function printPlan() {
+    if (!plan) return;
+    const scale = Number(window.prompt('Scale denominator. Use 100 for 1:100 and print at actual size.', '100'));
+    if (!Number.isFinite(scale) || scale <= 0) return;
+    const markup = exportSitePlanSvg(plan, [], {
+      levelId: scope === 'overview' ? null : currentLevel?.id, ordinal:activeOrdinal,showDimensions
+    });
+    const svg = new DOMParser().parseFromString(markup, 'image/svg+xml').documentElement;
+    const [, , w,h] = svg.getAttribute('viewBox')!.split(' ').map(Number);
+    svg.setAttribute('width', (w*1000/scale)+'mm');
+    svg.setAttribute('height', (h*1000/scale)+'mm');
+    const popup = window.open('','_blank');
+    if (!popup) { error = 'Allow the print window to open.'; return; }
+    popup.document.title = activeId + ' 1-' + scale;
+    popup.document.body.append(popup.document.importNode(svg,true));
+    popup.print();
   }
 
   function exportSvg() {
@@ -313,7 +431,7 @@
         const parsed = JSON.parse(await file.text()) as SitePlan;
         const errs = validateSitePlan(parsed);
         if (errs.length) throw new Error(errs[0]);
-        importedPlan = parsed;
+        importedPlan = await api<SitePlan>('/validate','POST',parsed);
         if (parsed.name) newPlanName = parsed.name;
         importStats = {
           levels: parsed.levels.filter(l => l.building_id).length,
@@ -345,7 +463,9 @@
       });
       if (!res.ok) {
         const payload = await res.json().catch(() => null);
-        throw new Error(typeof payload?.detail === 'string' ? payload.detail : res.statusText);
+        const detail = payload?.detail;
+      throw new Error(Array.isArray(detail) ? detail.map(d => d.loc.join('.') + ' — ' + d.msg).join(', ') :
+        typeof detail === 'string' ? detail : res.statusText);
       }
       const data = await res.json() as { plan: SitePlan; warnings: string[]; stats: Record<string, number> };
       importedPlan = data.plan;
@@ -427,7 +547,7 @@
 
       <div class="sp-plan-switcher">
         {#if plans.length > 0}
-          <select aria-label="Active property plan" value={activeId} onchange={e => { editorSessionKey += 1; void loadPlan(e.currentTarget.value); }}>
+          <select aria-label="Active property plan" value={activeId} disabled={loading || busy} onchange={e => void switchPlan(e.currentTarget)}>
             {#each plans as p (p.id)}
               <option value={p.id}>{p.name} ({p.id}){p.is_default ? ' ★ default' : ''}</option>
             {/each}
@@ -445,7 +565,7 @@
           showNewModal = true;
         }}>+ New plan</button>
         {#if activeEnvelope && !activeEnvelope.is_default}
-          <button type="button" class="light fp-btn-sm" onclick={makeDefault}>Set as default</button>
+          <button type="button" class="light fp-btn-sm" disabled={!!draft || mode === 'edit'} onclick={() => makeDefault().catch(e => error = String(e))}>Set as default</button>
         {/if}
         {#if activeEnvelope}
           <button type="button" class="light fp-btn-sm" onclick={() => { showHistory = !showHistory; }}>
@@ -455,13 +575,31 @@
       </div>
 
       <div class="sp-top-actions">
+        {#if mode === 'edit'}
+          <button type="button" class="light fp-btn-sm" onclick={() => exportJson(editor?.snapshot())}>Download work</button>
+        {:else if draft}
+          <button type="button" class="light fp-btn-sm" onclick={() => exportJson(draft?.plan)}>Download draft</button>
+          <button type="button" class="danger fp-btn-sm" onclick={discardDraft}>Discard draft</button>
+        {/if}
+        <button class="light fp-btn-sm" onclick={toggleConsumers}>Consumers</button>
         <a href="/api/v1/docs" target="_blank" rel="noreferrer" class="text-button">API</a>
         <button type="button" class="light fp-btn-sm" onclick={signOut}>Sign out</button>
       </div>
     </header>
 
-    <main class="sp-main">
+    <main class="sp-main" inert={loading || busy}>
+      {#if consumers.length}
+        <section class="card sp-history-bar">
+          <strong>Last check by application</strong>
+          {#each consumers as c}
+            <p>{c.name} · {c.plan_id} r{c.revision} · {c.confirmed ? 'Cache matched' : 'Sent update, awaiting check'} · {new Date(c.checked_at).toLocaleString()}</p>
+          {/each}
+        </section>
+      {/if}
       {#if error}<p class="error" role="alert">{error}</p>{/if}
+      {#if draft && draft.base_etag !== activeEnvelope?.etag}
+        <p class="error">Published version changed. Download your draft before discarding it and reopening the latest plan.</p>
+      {/if}
       {#if notice}<p class="notice" role="status">{notice}</p>{/if}
 
       {#if showHistory && activeEnvelope}
@@ -470,6 +608,20 @@
             <strong>Revision history · {activeEnvelope.name}</strong>
             <button type="button" class="close" onclick={() => { showHistory = false; }}>×</button>
           </div>
+          {#if comparison && priorPlan && plan}
+            <div class="revision-diff">
+              {#each [plan, priorPlan] as version,i}
+                <figure>
+                  <figcaption>{i ? 'Selected' : 'Published'} · {version.name}</figcaption>
+                  <svg width="100%" height="200" viewBox={`-2 -2 ${version.site.width_m+4} ${version.site.height_m+4}`} role="img" aria-label={version.name}>
+                    <defs>{@html renderArchitecturalDefs('diff'+i)}</defs>
+                    {@html renderArchitecturalBaseSvg(version,{defsPrefix:'diff'+i,ordinal:activeOrdinal,showDimensions:false})}
+                  </svg>
+                </figure>
+              {/each}
+              <pre>{comparison}</pre>
+            </div>
+          {/if}
           <div class="sp-history-list">
             {#each history as item (item.revision)}
               <div class="sp-history-row">
@@ -477,7 +629,8 @@
                 <span class="muted">{new Date(item.updated_at).toLocaleString()}</span>
                 <span class="muted">{item.updated_by}</span>
                 {#if item.revision !== activeEnvelope.revision}
-                  <button type="button" class="light fp-btn-xs" onclick={() => void restoreRev(item.revision)}>Restore</button>
+                  <button type="button" class="light fp-btn-xs" onclick={() => void compareRevision(item.revision)}>Compare</button>
+                  <button disabled={!!draft} type="button" class="light fp-btn-xs" onclick={() => restoreRev(item.revision).catch(e => error = String(e))}>Restore</button>
                 {:else}
                   <span class="tag status-ok">Current</span>
                 {/if}
@@ -503,9 +656,10 @@
       {:else if mode === 'edit'}
         {#key `${activeEnvelope?.id}:${editorSessionKey}`}
           <FloorPlanEditor
-            initialPlan={plan}
+            bind:this={editor}
+            initialPlan={draft?.plan ?? plan}
             initialLevelId={currentLevel?.id ?? plan.levels[0]?.id ?? null}
-            currentRevision={activeEnvelope?.revision ?? null}
+            propertyId={activeId}
             onSave={saveActivePlan}
             onDeletePlan={() => { confirmDelete = true; }}
             onCancel={() => { mode = 'preview'; }}
@@ -550,21 +704,34 @@
             </div>
 
             <div class="fp-toolbar-group">
-              <button type="button" class="primary fp-btn-sm" onclick={() => { editorSessionKey += 1; mode = 'edit'; }}>Edit in CAD</button>
-              <button type="button" class="light fp-btn-sm" onclick={exportJson}>Export JSON</button>
+              <button type="button" class="primary fp-btn-sm" onclick={() => { editorSessionKey += 1; mode = 'edit'; }}>{draft ? 'Resume draft' : 'Edit in CAD'}</button>
+              <button class="light fp-btn-sm" onclick={async () => {
+                const url = new URL(location.href);
+                url.search = new URLSearchParams({plan:activeId,level:currentLevel?.id ?? ''}).toString();
+                try { await navigator.clipboard.writeText(url.href); notice = 'Floor link copied.'; }
+                catch { window.prompt('Copy floor link',url.href); }
+              }}>Copy link</button>
+              <button type="button" class="light fp-btn-sm" onclick={() => exportJson()}>Export JSON</button>
+              <button class="light fp-btn-sm" onclick={printPlan}>Print to scale</button>
               <button type="button" class="light fp-btn-sm" onclick={exportSvg}>Export SVG</button>
               <button type="button" class="danger fp-btn-sm" onclick={() => { confirmDelete = true; }}>Delete plan</button>
             </div>
           </header>
 
           <div class="sp-preview-stage">
-            <!-- svelte-ignore a11y_click_events_have_key_events -->
+            <!-- Building pills are keyboard buttons in the generated SVG. -->
+            <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
             <svg
               bind:this={svgEl}
               class="fp-svg"
               viewBox={`${view.x} ${view.y} ${view.w} ${view.h}`}
               onwheel={handlePreviewWheel}
               onclick={handlePreviewClick}
+              onkeydown={event => {
+                if (event.key !== 'Enter' && event.key !== ' ') return;
+                const building = (event.target as Element)?.closest('[data-open-building]')?.getAttribute('data-open-building');
+                if (building) { event.preventDefault(); scope = building; }
+              }}
               onpointerdown={e => {
                 if (e.button !== 0) return;
                 if ((e.target as Element | null)?.closest('[data-open-building]')) return;
@@ -597,6 +764,7 @@
             </div>
           </div>
         </section>
+        <Measurements {plan} />
       {/if}
     </main>
   </div>
@@ -621,6 +789,7 @@
               <input type="text" bind:value={newPlanName} placeholder="Home Property" required />
             </label>
           </div>
+          {#if error}<p class="error" role="alert">{error}</p>{/if}
           <label>Starting template
             <select bind:value={newPlanTemplate}>
               <option value="sample">Sample House + Garage + Garden</option>
@@ -657,6 +826,13 @@
                 <strong>{importStats.zones ?? 0}</strong> zone(s),
                 <strong>{importStats.fixtures ?? 0}</strong> fixture(s).
               </div>
+            {/if}
+            {#if importedPlan}
+              <p>{importedPlan.site.width_m} × {importedPlan.site.height_m} m · North {importedPlan.site.north_deg}°</p>
+              <svg width="100%" height="190" viewBox={`-2 -2 ${importedPlan.site.width_m+4} ${importedPlan.site.height_m+4}`} role="img" aria-label="Import preview">
+                <defs>{@html renderArchitecturalDefs('import')}</defs>
+                {@html renderArchitecturalBaseSvg(importedPlan,{defsPrefix:'import',showDimensions:false})}
+              </svg>
             {/if}
             {#if importWarnings.length > 0}
               <div class="fp-val-list">

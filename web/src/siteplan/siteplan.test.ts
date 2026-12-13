@@ -296,3 +296,10 @@ describe('siteplan SVG decomposition & export', () => {
     }
   });
 });
+
+it('escapes imported zone colors in exported SVG', () => {
+  const plan = createSampleSitePlan();
+  plan.zones[0].color = 'red" data-test="extra';
+  const svg = exportSitePlanSvg(plan, []);
+  assert.ok(!svg.includes(' data-test="extra'));
+});

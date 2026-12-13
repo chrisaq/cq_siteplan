@@ -41,6 +41,7 @@ Each consumer application (such as `chains-automation` and `cq_homenet`) owns it
 
 | Environment Variable | Description |
 | --- | --- |
+| `SITEPLAN_DEVELOPMENT` | Explicitly allow anonymous local administration only when both tokens are absent. Never enable on a shared deployment. |
 | `SITEPLAN_DB` | Path to SQLite database (default: `./siteplan.sqlite3`, container: `/data/siteplan.sqlite3`) |
 | `SITEPLAN_ADMIN_TOKEN` | Admin token for browser sign-in (`POST /api/v1/session`, 30-day `HttpOnly` cookie) and write API calls |
 | `SITEPLAN_READ_TOKEN` | Read-only bearer token for consumer apps (`GET /api/v1/plan`, `GET /api/v1/plans/{id}`) |
@@ -51,6 +52,44 @@ Each consumer application (such as `chains-automation` and `cq_homenet`) owns it
 Browser writes authenticated by session cookie require the `X-Siteplan-Write: 1` header and a matching `Origin`. Bearer-token API clients bypass cookie CSRF checks.
 
 ---
+
+## Editing and deployment
+
+**Save draft** and Ctrl+S save one shared admin draft per existing property.
+**Publish** saves the draft first, previews the impact on IDs and location paths,
+then asks before publishing a new revision. Cancelling leaves the draft saved.
+Opening an existing plan shows published geometry. Resume draft to edit it.
+Creating a new property, direct PUT, restore and default changes take effect
+immediately. Download work before leaving an editor that reports a conflict.
+Discarding a draft permanently deletes the unpublished copy.
+
+Open a floor with `/?plan=home&level=lvl:house-1` or use
+`/?plan=home&zone=z-h1-office`. Detect rooms expects closed walls joined at
+endpoints. Split walls at junctions first. Copying a story assigns new IDs and
+clears stair destinations. The measurement report uses footprint area and uniform
+ceiling height. Blueprint persistence is opt-in, browser-local, keyed by property
+and level, and subject to browser storage limits. Remove saved traces before
+sharing a browser profile. They survive sign-out and server-side deletion.
+
+### Upgrade sequence
+
+1. Back up the Siteplan and HomeNet SQLite databases. Check the target
+   property in HomeNet before its first sync. Existing placements inherit
+   the first synchronized property. Run HomeNet's Alembic upgrade through
+   `0007_property_placements` and deploy updated consumers first.
+2. Configure an admin token for Studio and a separate read token for consumers.
+   Read-only deployments can omit the admin token. Without tokens the service
+   requires explicit public read or development mode.
+3. Start Siteplan. Startup adds draft and consumer tables and unique indexes
+   on defaults and historical revisions. Existing plans remain published.
+   If duplicate defaults or revisions prevent index creation, reconcile the
+   conflicting records from a backup before retrying. No history is automatically
+   renumbered. Old geometry remains readable, but validation may require edits
+   before saving or restoring a legacy plan.
+4. Verify readiness, fetch the default and pinned plans, then check Consumers.
+   A matching ETag confirms that a client reported the current version on its
+   last request. It does not prove that the application is currently online.
+   Roll back the application and restore its pre-upgrade backup together.
 
 ## HTTP API
 
@@ -64,7 +103,23 @@ Browser writes authenticated by session cookie require the `X-Siteplan-Write: 1`
 | `DELETE` | `/api/v1/plans/{plan_id}` | Admin | Delete a plan (promotes another plan to default if needed) |
 | `GET` | `/api/v1/plans/{plan_id}/history` | Reader | List saved revisions (up to 50) |
 | `POST` | `/api/v1/plans/{plan_id}/restore/{revision}` | Admin | Restore a previous revision |
+| `GET` | `/api/v1/plans/{plan_id}/history/{revision}` | Reader | Published geometry at that revision |
+| `GET/PUT/DELETE` | `/api/v1/plans/{plan_id}/draft` | Admin | Fetch, save or discard the shared draft |
+| `POST` | `/api/v1/plans/{plan_id}/publish` | Admin | Atomically publish the matching draft |
+| `POST` | `/api/v1/validate` | Admin | Validate and normalize a v1 document without saving |
+| `GET` | `/api/v1/consumers` | Admin | Most recent authenticated consumer checks |
+| `GET` | `/api/v1/events` | Reader | Server-sent events containing published ID, revision and ETag tuples |
 | `GET` | `/health/live`, `/health/ready` | Public | Liveness and SQLite readiness probes |
+
+For create-only PUT use `If-None-Match: *`. Use `If-Match` with the current
+published ETag on writes. Legacy direct writes remain unconditional without it.
+Draft creation requires the published ETag. Subsequent draft writes, discard
+and publish require the draft ETag returned in the response JSON. A 412
+indicates a conflict. Drafts have no separate revision history.
+
+Clients may subscribe to the event stream and revalidate changed plans.
+The existing clients continue polling. Their bearer requests identify themselves
+using `X-Siteplan-Consumer` with `cq_homenet`, `chains-automation` or `cq_storage`.
 
 Interactive OpenAPI docs are available at `/api/v1/docs`.
 
@@ -113,11 +168,23 @@ Store device coordinates in your own app's database alongside your existing loca
 
 ### 3. Frontend: Shared Base Renderer & Composable Overlay Engine
 
-Sync the zero-dependency TypeScript core (`schema.ts`, `geometry.ts`, `overlays.ts`, `svg.ts`, `siteplan.test.ts`) into your app's `src/siteplan/` directory:
+Build the versioned ESM package with TypeScript declarations from the repository root after installing the web dependencies.
 
 ```sh
-./scripts/sync-siteplan-core.sh
+(cd web/src/siteplan && npm pack --pack-destination /tmp)
+uv run python scripts/contract.py
+../cq_homenet/.venv/bin/python scripts/contract.py --homenet
 ```
+
+The package exposes `@cq/siteplan/schema`, `@cq/siteplan/geometry`,
+`@cq/siteplan/overlays` and `@cq/siteplan/svg`. Install the tarball in a
+consumer to adopt the package. Existing consumers use vendored modules.
+Review their local differences before replacing files. The legacy sync script
+overwrites files, including consumer-specific changes.
+
+The JSON Schema in `contracts/` describes the wire types. Additional geometry
+and reference checks run in the validators. Regenerate the schema with
+`uv run python scripts/contract.py --write` when model changes are intentional.
 
 Then render the architectural base map inside your own interactive `<svg>`, passing declarative, data-driven `overlays` derived from your app's placed items and layer checkboxes:
 
@@ -211,8 +278,8 @@ npm --prefix web test
 npm --prefix web run check
 npm --prefix web run build
 
-# Run locally (no auth required when tokens are unset)
-SITEPLAN_INSECURE_COOKIE=1 uv run uvicorn siteplan_app.api:app --reload --port 8080
+# Run locally (explicit local mode with both tokens unset)
+SITEPLAN_DEVELOPMENT=1 SITEPLAN_INSECURE_COOKIE=1 uv run uvicorn siteplan_app.api:app --reload --port 8080
 ```
 
 ## Docker Build
@@ -221,3 +288,18 @@ SITEPLAN_INSECURE_COOKIE=1 uv run uvicorn siteplan_app.api:app --reload --port 8
 docker build -t registry.k8s.int.kotelett.no/siteplan:latest .
 docker push registry.k8s.int.kotelett.no/siteplan:latest
 ```
+
+## Measurements for applications
+
+Import `routeLengthM`, `openingContext` and `zoneVolumes` from
+`@cq/siteplan/spatial`. Route length sums supplied cable segments in site
+coordinates including level elevations and offsets. Supply bends and risers
+explicitly. Opening context samples both sides of each opening and preserves
+overlapping zones. Window bearings require an identifiable exterior edge and
+assume clockwise north from the top of the site drawing. Materials are optional
+wall metadata. Consumers own their physical models and device-specific values.
+
+In Studio, use Arrange fixtures to offset, duplicate, align or distribute a
+selection on one level. Print to scale opens the browser print dialog. Choose
+actual size and a sheet large enough for the requested scale. Select Save as PDF
+for a file.

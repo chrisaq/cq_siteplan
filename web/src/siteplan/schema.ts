@@ -46,6 +46,7 @@ export type Opening = {
 export type WallKind = 'exterior' | 'interior' | 'fence' | 'retaining';
 
 export type Wall = {
+  material?: string | null;
   id: string;
   level_id: string;
   a: Point2D;
@@ -136,6 +137,7 @@ export type DevicePlacement = {
 export type FloorPlanSnapshot = {
   plan: SitePlan | null;
   placements: DevicePlacement[];
+  orphaned?: DevicePlacement[];
   updated_at: string | null;
   updated_by: string | null;
   plan_id?: string | null;
@@ -406,9 +408,31 @@ export function validateSitePlan(plan: SitePlan): string[] {
   if (!(plan.site.width_m > 0 && plan.site.height_m > 0)) {
     errors.push('Site width and height must be positive meters');
   }
+  function unique(items: {id:string}[], kind:string) {
+    if (new Set(items.map(x => x.id)).size !== items.length) errors.push('Duplicate ' + kind + ' ID');
+  }
+  unique(plan.zones, 'zone');
+  unique(plan.walls, 'wall');
+  unique(plan.fixtures, 'fixture');
+  const cross = (a:Point2D,b:Point2D,c:Point2D) => (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0]);
+  function polygon(points:Point2D[], label:string) {
+    for (let i=0; i<points.length; i++) {
+      const a=points[i], b=points[(i+1)%points.length];
+      if (!a.every(Number.isFinite)) errors.push('Invalid coordinate in ' + label);
+      for (let j=i+2; j<points.length; j++) {
+        const c=points[j], d=points[(j+1)%points.length];
+        if (cross(a,b,c)*cross(a,b,d)<0 && cross(c,d,a)*cross(c,d,b)<0) {
+          errors.push(label + ' intersects itself');
+          return;
+        }
+      }
+    }
+  }
+  const floors = new Set<string>();
   const bldIds = new Set<string>();
   for (const b of plan.buildings) {
     if (bldIds.has(b.id)) errors.push(`Duplicate building ID: ${b.id}`);
+    polygon(b.footprint, b.name);
     bldIds.add(b.id);
     if (b.footprint.length < 3 || polygonAreaM2Raw(b.footprint) <= 1e-6) {
       errors.push(`Building "${b.name}" footprint must have non-zero area`);
@@ -417,6 +441,10 @@ export function validateSitePlan(plan: SitePlan): string[] {
   const lvlById = new Map<string, Level>();
   for (const lvl of plan.levels) {
     if (lvlById.has(lvl.id)) errors.push(`Duplicate level ID: ${lvl.id}`);
+    const floor = lvl.building_id ? JSON.stringify([lvl.building_id,lvl.ordinal]) : 'outdoor';
+    if (floors.has(floor)) errors.push('Duplicate floor or outdoor level ' + lvl.name);
+    floors.add(floor);
+    if (lvl.footprint) polygon(lvl.footprint,lvl.name);
     lvlById.set(lvl.id, lvl);
     if (lvl.building_id && !bldIds.has(lvl.building_id)) {
       errors.push(`Level "${lvl.name}" references unknown building ${lvl.building_id}`);
@@ -433,6 +461,8 @@ export function validateSitePlan(plan: SitePlan): string[] {
   const seenPaths = new Map<string, string>();
   for (const zone of plan.zones) {
     if (!lvlById.has(zone.level_id)) errors.push(`Zone "${zone.name}" references unknown level ${zone.level_id}`);
+    polygon(zone.polygon,zone.name);
+    if (zone.color && !/^(?:#[0-9a-f]{3,4}|#[0-9a-f]{6}(?:[0-9a-f]{2})?|[a-z]+|rgba?[(][0-9., %]+[)])$/i.test(zone.color)) errors.push('Invalid color for ' + zone.name);
     const segErr = validateSegment(zone.slug);
     if (segErr) errors.push(`Zone "${zone.name}" slug "${zone.slug}": ${segErr}`);
     if (zone.polygon.length < 3 || polygonAreaM2Raw(zone.polygon) <= 1e-6) {
@@ -466,11 +496,19 @@ export function validateSitePlan(plan: SitePlan): string[] {
     if (!lvlById.has(wall.level_id)) errors.push(`Wall ${wall.id} references unknown level ${wall.level_id}`);
     const len = Math.hypot(wall.b[0] - wall.a[0], wall.b[1] - wall.a[1]);
     if (len <= 1e-4) errors.push(`Wall ${wall.id} has zero length`);
-    for (const op of wall.openings) {
+    unique(wall.openings, 'opening');
+    let end = 0;
+    for (const op of [...wall.openings].sort((a,b) => a.offset_m-b.offset_m)) {
+      if (op.offset_m < end-0.001) errors.push('Overlapping openings on wall ' + wall.id);
+      end = op.offset_m + op.width_m;
       if (op.offset_m < 0 || op.width_m <= 0 || op.offset_m + op.width_m > len + 1e-3) {
         errors.push(`Opening ${op.id} does not fit on wall ${wall.id}`);
       }
     }
+  }
+  for (const fix of plan.fixtures) {
+    if (!lvlById.has(fix.level_id) || (fix.connects_level_id != null && !lvlById.has(fix.connects_level_id))) errors.push('Unknown level on fixture ' + fix.id);
+    if (![fix.x_m,fix.y_m,fix.rotation_deg,fix.width_m,fix.height_m].every(Number.isFinite) || !(fix.width_m > 0 && fix.height_m > 0)) errors.push('Invalid fixture dimensions ' + fix.id);
   }
   return errors;
 }

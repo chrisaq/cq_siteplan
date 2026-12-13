@@ -282,3 +282,96 @@ def test_import_sh3d_dxf_and_svg(client):
         content=b"not-a-plan",
     )
     assert r_bad.status_code == 422
+
+
+def test_draft_publication_and_conflicts(client):
+    path = "/api/v1/plans/home"
+    admin = {"Authorization": "Bearer admin-secret"}
+    reader = {"Authorization": "Bearer reader-secret"}
+    create = {**admin, "If-None-Match": "*"}
+    first = client.put(path, headers=create, json=_sample_plan("Live")).json()
+    assert client.put(path, headers=create, json=_sample_plan()).status_code == 412
+    match = {**admin, "If-Match": first["etag"]}
+    draft = client.put(path + "/draft", headers=match, json=_sample_plan("New")).json()
+    assert client.get(path + "/draft", headers=reader).status_code == 403
+    assert client.get(path, headers=reader).json() == first
+    assert client.put(path + "/draft", headers=match, json=_sample_plan()).status_code == 412
+    current = {**admin, "If-Match": draft["etag"]}
+    assert client.post(path + "/publish", headers=match).status_code == 412
+    assert client.post(path + "/publish", headers=current).json()["name"] == "New"
+    assert client.get(path + "/draft", headers=admin).json() is None
+    assert client.get(path + "/history/1", headers=reader).json()["name"] == "Live"
+    assert client.put(path, headers=match, json=_sample_plan()).status_code == 412
+    assert client.delete(path, headers=match).status_code == 412
+
+
+def test_read_only_configuration(client, monkeypatch):
+    monkeypatch.delenv("SITEPLAN_ADMIN_TOKEN")
+    assert client.get("/api/v1/session").status_code == 401
+    assert client.post("/api/v1/session", headers=WRITE_HEADERS, json={"token": ""}).status_code == 401
+    assert client.put("/api/v1/plans/home", headers=WRITE_HEADERS, json=_sample_plan()).status_code == 401
+
+
+def test_history_and_default(client):
+    path = "/api/v1/plans/home"
+    headers = {"Authorization": "Bearer admin-secret"}
+    for i in range(51):
+        old = client.put(path, headers=headers, json=_sample_plan(str(i))).json()
+    assert len(client.get(path + "/history", headers=headers).json()) == 50
+    assert client.get(path + "/history/1", headers=headers).status_code == 404
+    client.put("/api/v1/plans/other?set_default=true", headers=headers, json=_sample_plan())
+    assert client.get(path, headers=headers).json()["etag"] != old["etag"]
+
+
+def test_svg_transform_and_skipped_elements():
+    from siteplan_app.importers import import_svg
+    result = import_svg("""<svg width="400" height="400" viewBox="0 0 200 200">
+        <defs><line x2="900"/></defs>
+        <g transform="translate(10,20) rotate(90)"><g transform="scale(2)">
+        <line x2="100"/><path d="M0 0"/></g></g></svg>""")
+    assert len(result.plan.walls) == 1
+    assert result.plan.walls[0].b == (0, 4)
+    assert "path" in result.warnings[0]
+
+
+def test_legacy_write_conflict_and_draft_recovery(client):
+    admin = {"Authorization": "Bearer admin-secret"}
+    path = "/api/v1/plans/home"
+    first = client.put(path, headers=admin, json=_sample_plan()).json()
+    draft = client.put(path + "/draft", headers={**admin, "If-Match": first["etag"]},
+                       json=_sample_plan("Unpublished")).json()
+    client.put(path, headers=admin, json=_sample_plan("External"))
+    match = {**admin, "If-Match": draft["etag"]}
+    assert client.post(path + "/publish", headers=match).status_code == 412
+    assert client.get(path + "/draft", headers=admin).json()["plan"]["name"] == "Unpublished"
+    assert client.delete(path + "/draft", headers=admin).status_code == 412
+    assert client.delete(path + "/draft", headers=match).status_code == 200
+    assert client.get(path, headers=admin).json()["name"] == "External"
+
+
+def test_consumer_check_requires_matching_etag(client):
+    admin = {"Authorization": "Bearer admin-secret"}
+    reader = {"Authorization": "Bearer reader-secret", "X-Siteplan-Consumer": "cq_homenet"}
+    client.put("/api/v1/plans/home", headers=admin, json=_sample_plan())
+    response = client.get("/api/v1/plan", headers=reader)
+    assert client.get("/api/v1/consumers", headers=reader).status_code == 403
+    assert not client.get("/api/v1/consumers", headers=admin).json()[0]["confirmed"]
+    assert client.get("/api/v1/plan", headers={**reader, "If-None-Match": response.headers["etag"]}).status_code == 304
+    assert client.get("/api/v1/consumers", headers=admin).json()[0]["confirmed"]
+
+
+def test_reject_geometry_errors(client):
+    headers = {"Authorization": "Bearer admin-secret"}
+    for kind in ("story", "color", "polygon", "overlap"):
+        plan = _sample_plan()
+        if kind == "story":
+            plan["levels"][-1]["ordinal"] = 0
+        if kind == "color":
+            plan["zones"][0]["color"] = 'red" data-test="extra'
+        if kind == "polygon":
+            plan["zones"][0]["polygon"] = [[0, 0], [4, 3], [0, 3], [2, 0]]
+        if kind == "overlap":
+            plan["walls"][0]["openings"] = [
+                dict(id=str(i), kind="door", offset_m=i/2, width_m=1) for i in range(2)
+            ]
+        assert client.post("/api/v1/validate", headers=headers, json=plan).status_code == 422, kind

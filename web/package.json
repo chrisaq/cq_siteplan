@@ -6,7 +6,7 @@
     "dev": "vite",
     "build": "vite build",
     "check": "svelte-check",
-    "test": "node --test src/siteplan/siteplan.test.ts"
+    "test": "node --test src/siteplan/siteplan.test.ts src/editor.test.ts"
   },
   "dependencies": {
     "svelte": "^5.55.2"

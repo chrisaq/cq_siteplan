@@ -164,3 +164,8 @@ h1, h2, h3, h4, h5, p { margin: 0; }
 .fp-modal-body input, .fp-modal-body select { padding: 7px 9px; border: 1px solid var(--border); border-radius: 7px; }
 .fp-modal-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 8px; border-top: 1px solid var(--border-subtle); }
 .fp-modal-actions { display: flex; gap: 8px; }
+
+.revision-diff { display:grid; grid-template-columns: repeat(auto-fit,minmax(230px,1fr)); gap:12px; }
+.revision-diff figure { margin:0; padding:12px; background:#f8fbfc; }
+.revision-diff pre { max-height:220px; overflow:auto; white-space:pre-wrap; }
+.fp-editor-shell fieldset { min-width:0; margin:0; padding:0; border:none; }

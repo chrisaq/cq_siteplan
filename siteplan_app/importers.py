@@ -215,7 +215,10 @@ def import_sh3d(data: bytes, *, name: str | None = None) -> ImportResult:
                 target = next((n for n in zf.namelist() if n.lower().endswith("home.xml")), None)
                 if not target:
                     raise ValueError("Sweet Home 3D archive does not contain Home.xml")
-                xml_bytes = zf.read(target)
+                with zf.open(target) as stream:
+                    xml_bytes = stream.read(MAX_IMPORT_BYTES + 1)
+                if len(xml_bytes) > MAX_IMPORT_BYTES:
+                    raise ValueError("Expanded Home.xml exceeds 20 MiB")
         except zipfile.BadZipFile as exc:
             raise ValueError("Invalid .sh3d archive") from exc
     else:
@@ -678,6 +681,77 @@ def _parse_svg_points(raw: str, scale: float) -> list[Point2D]:
     return [(nums[i] * scale, nums[i + 1] * scale) for i in range(0, len(nums) - 1, 2)]
 
 
+def _svg_transform(raw: str):
+    """Return the affine transform in SVG list order using a homogeneous matrix."""
+    def compose(left, right):
+        a,b,c,d,e,f = left
+        x,y,u,v,w,z = right
+        return (a*x+c*y, b*x+d*y, a*u+c*v, b*u+d*v, a*w+c*z+e, b*w+d*z+f)
+
+    matrix = (1,0,0,1,0,0)
+    while raw.strip(" ,\n\t\r"):
+        match = re.match(r"[\s,]*([A-Za-z]+)\s*[(]([^()]*)[)]", raw)
+        if not match:
+            raise ValueError("Invalid SVG transform")
+        op, args = match.groups()
+        vals = [float(n) for n in re.split(r"[\s,]+", args.strip())]
+        raw = raw[match.end():]
+        if op == "matrix" and len(vals) == 6:
+            step = tuple(vals)
+        elif op == "scale" and len(vals) in (1,2):
+            step = (vals[0],0,0,vals[-1],0,0)
+        elif op == "translate" and len(vals) in (1,2):
+            step = (1,0,0,1,vals[0],vals[1] if len(vals)==2 else 0)
+        elif op == "rotate" and len(vals) in (1,3):
+            angle = math.radians(vals[0])
+            c, t = math.cos(angle), math.sin(angle)
+            x, y = vals[1:] if len(vals)==3 else (0,0)
+            step = (c,t,-t,c,x-c*x+t*y,y-t*x-c*y)
+        elif op in ("skewX","skewY") and len(vals)==1:
+            k = math.tan(math.radians(vals[0]))
+            step = (1,0,k,1,0,0) if op=="skewX" else (1,k,0,1,0,0)
+        else:
+            raise ValueError(f"Unsupported SVG transform {op}")
+        matrix = compose(matrix, step)
+    return matrix
+
+
+def _svg_elements(root, warnings):
+    prefix = ""
+    if root.get("viewBox"):
+        x,y,w,h = map(float, re.split(r"[\s,]+", root.get("viewBox").strip()))
+        if min(w,h) <= 0:
+            raise ValueError("Invalid viewBox")
+        try:
+            sx = float(root.get("width",str(w)).removesuffix("px")) / w
+            sy = float(root.get("height",str(h)).removesuffix("px")) / h
+        except ValueError:
+            warnings.append("Non-pixel viewport dimensions ignored. Check the scale.")
+            sx = sy = 1
+        aspect = root.get("preserveAspectRatio","xMidYMid meet")
+        if aspect != "none":
+            sx = sy = max(sx,sy) if "slice" in aspect else min(sx,sy)
+        prefix = f"scale({sx} {sy}) translate({-x} {-y})"
+    stack = [(root,prefix,0)]
+    skipped = set()
+    while stack:
+        el, parent, depth = stack.pop()
+        if depth > 64:
+            raise ValueError("SVG nesting exceeds 64 levels")
+        tag = el.tag.split("}")[-1].lower()
+        if tag in {"defs","clippath","symbol","mask","metadata","pattern","marker","title","desc","style"}:
+            continue
+        transform = parent + " " + el.get("transform","")
+        if tag in {"svg","g","a"}:
+            stack.extend((child,transform,depth+1) for child in reversed(el))
+        elif tag in {"line","polygon","polyline","rect"}:
+            yield el, _svg_transform(transform)
+        else:
+            skipped.add(tag)
+    if skipped:
+        warnings.append("Skipped unsupported elements " + ", ".join(sorted(skipped)))
+
+
 def import_svg(text: str, *, px_per_meter: float = 100.0, name: str | None = None) -> ImportResult:
     """Import basic 2D vector geometry (<line>, <rect>, <polygon>, <polyline>) from an SVG file."""
     if not math.isfinite(px_per_meter) or px_per_meter <= 0:
@@ -691,7 +765,15 @@ def import_svg(text: str, *, px_per_meter: float = 100.0, name: str | None = Non
     raw_segments: list[tuple[Point2D, Point2D, float]] = []
     raw_zones: list[tuple[str, list[Point2D]]] = []
 
-    for el in root.iter():
+    warnings = []
+    for el, (aa,bb,cc,dd,ee,ff) in _svg_elements(root, warnings):
+        def project(point):
+            x, y = point
+            return (aa*x+cc*y+ee*scale, bb*x+dd*y+ff*scale)
+
+        def segment(a,b,thickness):
+            raw_segments.append((project(a),project(b),thickness))
+
         tag = el.tag.split("}")[-1].lower()
         if tag == "line":
             try:
@@ -700,18 +782,19 @@ def import_svg(text: str, *, px_per_meter: float = 100.0, name: str | None = Non
                 x2 = float(el.attrib.get("x2", "0")) * scale
                 y2 = float(el.attrib.get("y2", "0")) * scale
             except ValueError:
+                warnings.append(f"Skipped {tag} with non-numeric dimensions")
                 continue
             if math.hypot(x2 - x1, y2 - y1) >= 0.01:
-                raw_segments.append(((x1, y1), (x2, y2), 0.14))
+                segment((x1,y1),(x2,y2),0.14)
         elif tag == "polyline":
             pts = _parse_svg_points(el.attrib.get("points", ""), scale)
             for k in range(len(pts) - 1):
                 if math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]) >= 0.01:
-                    raw_segments.append((pts[k], pts[k + 1], 0.14))
+                    segment(pts[k],pts[k+1],0.14)
         elif tag == "polygon":
             pts = _parse_svg_points(el.attrib.get("points", ""), scale)
             if len(pts) >= 3 and _polygon_area(pts) > 1e-4:
-                raw_zones.append((el.attrib.get("id") or f"Zone {len(raw_zones) + 1}", pts))
+                raw_zones.append((el.attrib.get("id") or f"Zone {len(raw_zones) + 1}", list(map(project, pts))))
         elif tag == "rect":
             try:
                 x = float(el.attrib.get("x", "0")) * scale
@@ -719,18 +802,19 @@ def import_svg(text: str, *, px_per_meter: float = 100.0, name: str | None = Non
                 w = float(el.attrib.get("width", "0")) * scale
                 h = float(el.attrib.get("height", "0")) * scale
             except ValueError:
+                warnings.append(f"Skipped {tag} with non-numeric dimensions")
                 continue
             if w <= 0.01 or h <= 0.01:
                 continue
             # Thin elongated rects are commonly drawn as walls in SVG floor plans
             if min(w, h) <= 0.35 and max(w, h) >= min(w, h) * 3:
                 if w >= h:
-                    raw_segments.append(((x, y + h / 2), (x + w, y + h / 2), max(0.01, min(1.0, h))))
+                    segment((x,y+h/2),(x+w,y+h/2),max(0.01,min(1.0,h*math.hypot(cc,dd))))
                 else:
-                    raw_segments.append(((x + w / 2, y), (x + w / 2, y + h), max(0.01, min(1.0, w))))
+                    segment((x+w/2,y),(x+w/2,y+h),max(0.01,min(1.0,w*math.hypot(aa,bb))))
             else:
                 pts = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
-                raw_zones.append((el.attrib.get("id") or f"Zone {len(raw_zones) + 1}", pts))
+                raw_zones.append((el.attrib.get("id") or f"Zone {len(raw_zones) + 1}", list(map(project, pts))))
 
     all_xs: list[float] = []
     all_ys: list[float] = []
@@ -801,7 +885,7 @@ def import_svg(text: str, *, px_per_meter: float = 100.0, name: str | None = Non
         fixtures=[],
         width_m=max_x - min_x,
         height_m=max_y - min_y,
-        warnings=[],
+        warnings=warnings,
     )
 
 

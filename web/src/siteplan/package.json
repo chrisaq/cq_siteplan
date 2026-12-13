@@ -1,0 +1,12 @@
+{
+  "name": "@cq/siteplan",
+  "version": "1.1.0",
+  "type": "module",
+  "files": ["lib"],
+  "exports": {
+    "./*": {"types": "./lib/*.d.ts", "import": "./lib/*.js"}
+  },
+  "scripts": {
+    "prepack": "tsc --target es2022 --module nodenext --strict --skipLibCheck --declaration --rewriteRelativeImportExtensions --outDir lib schema.ts geometry.ts svg.ts overlays.ts spatial.ts"
+  }
+}

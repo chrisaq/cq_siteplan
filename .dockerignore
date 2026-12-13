@@ -6,3 +6,4 @@ __pycache__
 *.sqlite3-*
 web/node_modules
 web/dist
+web/src/siteplan/lib/

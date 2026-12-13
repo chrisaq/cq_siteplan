@@ -14,6 +14,28 @@
     decomposeWall, polygonPointsAttr, renderFixtureSvg, renderLevelGeometrySvg, wallColor, ZONE_STYLES,
   } from '../../siteplan/svg.ts';
 
+  import FixtureGroup from './FixtureGroup.svelte';
+  import {History} from './history.ts';
+  import {copyStory, parallelWall, closedRooms} from './operations.ts';
+
+  let copyCurrent = $state(false);
+  let offsetM = $state(1);
+  function detectRooms() {
+    const signature = (ring:Point2D[]) => ring.map(p => p.join(',')).sort().join('|');
+    const existing = new Set(levelZones.map(z => signature(z.polygon)));
+    const rooms = closedRooms(levelWalls).filter(r => !existing.has(signature(r)));
+    if (!rooms.length) { saveError = 'No new closed rooms. Join wall endpoints at every corner and junction.'; return; }
+    if (!window.confirm(`Create ${rooms.length} room zones on this floor?`)) return;
+    pushUndo();
+    const used = new Set(levelZones.map(z => z.slug));
+    let i = 1;
+    for (const polygon of rooms) {
+      while (used.has('room_' + i)) i++;
+      draft.zones.push({id:uid('z'),level_id:activeLevelId,slug:'room_'+i,name:'Room '+i++,parent_id:null,kind:'custom',polygon});
+    }
+    saveError = '';
+  }
+
   type Tool = 'select' | 'wall' | 'door' | 'window' | 'passage' | 'zone_rect' | 'zone_poly' | 'fixture' | 'measure' | 'calibrate';
   type Selection =
     | { type: 'wall'; id: string }
@@ -32,15 +54,15 @@
   let {
     initialPlan,
     initialLevelId = null,
-    currentRevision = null,
+    propertyId,
     onSave,
     onDeletePlan,
     onCancel,
   }: {
     initialPlan: SitePlan;
     initialLevelId?: string | null;
-    currentRevision?: number | null;
-    onSave: (plan: SitePlan) => Promise<void>;
+    propertyId: string;
+    onSave: (plan: SitePlan, publish: boolean) => Promise<void>;
     onDeletePlan?: () => void;
     onCancel: () => void;
   } = $props();
@@ -60,8 +82,9 @@
   let selection = $state<Selection>(null);
 
   // Undo / Redo stacks
-  let undoStack = $state<SitePlan[]>([]);
-  let redoStack = $state<SitePlan[]>([]);
+  const edits = new History();
+  let canUndo = $state(false);
+  let canRedo = $state(false);
   let dirty = $state(false);
   let saving = $state(false);
   let saveError = $state('');
@@ -99,6 +122,35 @@
 
   // Blueprint trace image (client-side only)
   let blueprintUrl = $state<string | null>(null);
+  let blueprintRotation = $state(0);
+  let traceLocked = $state(false);
+  const traceKey = $derived('siteplan.trace.v1.' + propertyId + '.' + activeLevelId);
+  $effect(() => {
+    const key = traceKey;
+    calPoints = [];
+    blueprintUrl = null;
+    traceLocked = false;
+    blueprintRotation = 0;
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return;
+      const trace = JSON.parse(raw);
+      blueprintUrl = trace.url;
+      blueprintOpacity = trace.opacity;
+      blueprintScale = trace.scale;
+      blueprintRotation = trace.rotation;
+      blueprintOffset = trace.offset;
+      blueprintNatSize = trace.size;
+      traceLocked = true;
+    } catch { saveError = 'Could not load the local tracing image.'; }
+  });
+  function saveTrace() {
+    try {
+      localStorage.setItem(traceKey, JSON.stringify({url:blueprintUrl, opacity:blueprintOpacity,
+        scale:blueprintScale,rotation:blueprintRotation,offset:blueprintOffset,size:blueprintNatSize}));
+      traceLocked = true;
+    } catch { saveError = 'Browser storage full. Use a smaller image.'; }
+  }
   let blueprintOpacity = $state(0.35);
   let blueprintScale = $state(1);
   let blueprintOffset = $state<Point2D>([0, 0]);
@@ -167,7 +219,8 @@
 
   // Check if newLevelBuildingId + newLevelOrdinal already exists
   const duplicateStoryWarning = $derived.by(() => {
-    if (!showAddLevel || !newLevelBuildingId) return '';
+    if (!showAddLevel) return '';
+    if (!newLevelBuildingId) return draft.levels.some(l => !l.building_id) ? 'An outdoor level already exists.' : '';
     const existing = draft.levels.find(
       l => l.building_id === newLevelBuildingId && l.ordinal === Number(newLevelOrdinal),
     );
@@ -250,40 +303,32 @@
   });
 
   function uid(prefix: string): string {
-    return `${prefix}_${Math.random().toString(36).slice(2, 8)}`;
+    const bytes = crypto.getRandomValues(new Uint32Array(3));
+    return prefix + '_' + Array.from(bytes, n => n.toString(16).padStart(8,'0')).join('');
   }
 
   function pushUndo() {
-    undoStack = [...undoStack.slice(-39), structuredClone($state.snapshot(draft))];
-    redoStack = [];
+    edits.begin($state.snapshot(draft));
+    canUndo = true;
+    canRedo = false;
     dirty = true;
+    savedFlash = false;
   }
 
-  function undo() {
-    const prev = undoStack.at(-1);
-    if (!prev) return;
-    redoStack = [...redoStack, structuredClone($state.snapshot(draft))];
-    undoStack = undoStack.slice(0, -1);
-    draft = prev;
-    if (!draft.levels.some(l => l.id === activeLevelId)) {
-      activeLevelId = draft.levels[0]?.id ?? activeLevelId;
-    }
-    selection = null;
-    dirty = true;
-  }
-
-  function redo() {
-    const next = redoStack.at(-1);
+  function stepHistory(forward: boolean) {
+    const next = edits.step($state.snapshot(draft),forward);
     if (!next) return;
-    undoStack = [...undoStack, structuredClone($state.snapshot(draft))];
-    redoStack = redoStack.slice(0, -1);
+    canUndo = edits.canUndo;
+    canRedo = edits.canRedo;
     draft = next;
-    if (!draft.levels.some(l => l.id === activeLevelId)) {
-      activeLevelId = draft.levels[0]?.id ?? activeLevelId;
-    }
+    if (!draft.levels.some(l => l.id === activeLevelId)) activeLevelId = draft.levels[0]?.id ?? activeLevelId;
     selection = null;
     dirty = true;
+    savedFlash = false;
   }
+
+  const undo = () => stepHistory(false);
+  const redo = () => stepHistory(true);
 
   function fitLevel() {
     if (activeBuilding) {
@@ -300,7 +345,7 @@
     rectStart = null;
     polyPoints = [];
     selection = null;
-    fitLevel();
+    untrack(fitLevel);
   });
 
   // Suggest smart defaults for + Story whenever building or floor ordinal changes
@@ -328,6 +373,7 @@
     showAddBuilding = false;
     showAddLevel = !showAddLevel;
     if (showAddLevel) {
+      copyCurrent = false;
       const bId = activeBuilding?.id ?? draft.buildings[0]?.id ?? '';
       newLevelBuildingId = bId;
       suggestStoryDefaults(bId);
@@ -392,6 +438,7 @@
     const raw = clientToWorld(event.clientX, event.clientY);
 
     if (tool === 'calibrate') {
+      if (traceLocked) return;
       calPoints = [...calPoints.slice(-1), raw];
       return;
     }
@@ -506,6 +553,11 @@
     const targetCenter = centerOffsetM ?? len / 2;
     const offset = roundM(Math.max(0, Math.min(len - width, targetCenter - width / 2)), 0.01);
     if (offset + width > len + 1e-3) return;
+    if (wall.openings.some(o => o.offset_m < offset + width - 0.001 && o.offset_m + o.width_m > offset + 0.001)) {
+      saveError = 'This opening overlaps another. Use the canvas to choose a different position.';
+      return;
+    }
+    saveError = '';
     pushUndo();
     const op: Opening = {
       id: uid('op'),
@@ -598,9 +650,13 @@
           const snapped = snappedWorld(raw, other, wall.id);
           if (distanceM(other, snapped) >= 0.01 && (snapped[0] !== wall[ds.end][0] || snapped[1] !== wall[ds.end][1])) {
             if (!ds.moved) { pushUndo(); ds.moved = true; }
-            wall[ds.end] = snapped;
-            const newLen = distanceM(wall.a, wall.b);
-            wall.openings = wall.openings.filter(op => op.offset_m + op.width_m <= newLen + 1e-3);
+            const linked = levelWalls.flatMap(w => (['a','b'] as const)
+              .filter(end => distanceM(w[end], wall[ds.end]) < 0.0001).map(end => ({w,end})));
+            for (const {w,end} of linked) {
+              const len = distanceM(w[end === 'a' ? 'b' : 'a'], snapped);
+              if (len < 0.01 || w.openings.some(op => op.offset_m + op.width_m > len + 0.001)) return;
+            }
+            for (const {w,end} of linked) w[end] = [...snapped];
             draft.walls = [...draft.walls];
           }
         }
@@ -812,10 +868,14 @@
     if (len < 0.04) return;
     const half = len / 2;
     const mid: Point2D = [roundM((wall.a[0] + wall.b[0]) / 2, 0.01), roundM((wall.a[1] + wall.b[1]) / 2, 0.01)];
+    if (wall.openings.some(op => op.offset_m < half - 0.001 && op.offset_m + op.width_m > half + 0.001)) {
+      saveError = 'The midpoint crosses an opening. Move the opening before splitting.';
+      return;
+    }
     const firstOps = wall.openings.filter(op => op.offset_m + op.width_m <= half + 1e-3);
     const secondOps = wall.openings
       .filter(op => op.offset_m >= half - 1e-3)
-      .map(op => ({ ...op, id: uid('op'), offset_m: roundM(Math.max(0, op.offset_m - half), 0.01) }));
+      .map(op => ({ ...op, offset_m: roundM(Math.max(0, op.offset_m - half), 0.01) }));
     pushUndo();
     const w1: Wall = { ...wall, b: mid, openings: firstOps };
     const w2: Wall = {
@@ -824,11 +884,18 @@
       a: mid,
       b: [...wall.b],
       thickness_m: wall.thickness_m,
+      material: wall.material,
       kind: wall.kind,
       openings: secondOps,
     };
     draft.walls = draft.walls.flatMap(w => w.id === wall.id ? [w1, w2] : [w]);
     selection = { type: 'wall', id: w1.id };
+  }
+
+  export function snapshot() { return $state.snapshot(draft); }
+
+  export function canLeave() {
+    return !saving && (!dirty || window.confirm('Discard unsaved changes?'));
   }
 
   function handleExit() {
@@ -938,7 +1005,7 @@
       : draft.levels.filter(l => l.building_id === bld.id);
     if (!targetLevels.length || bld.footprint.length < 3) return;
     const targetIds = new Set(targetLevels.map(l => l.id));
-    pushUndo();
+    const unmatched = draft.walls.filter(w => targetIds.has(w.level_id) && w.kind === 'exterior');
     const kept = draft.walls.filter(w => !(targetIds.has(w.level_id) && w.kind === 'exterior'));
     const created: Wall[] = [];
     for (const lvl of targetLevels) {
@@ -947,6 +1014,10 @@
         const a: Point2D = [fp[i][0], fp[i][1]];
         const b: Point2D = [fp[(i + 1) % fp.length][0], fp[(i + 1) % fp.length][1]];
         if (distanceM(a, b) < 0.01) continue;
+        const match = unmatched.findIndex(w => w.level_id === lvl.id &&
+          ((distanceM(w.a,a) < 0.001 && distanceM(w.b,b) < 0.001) ||
+           (distanceM(w.b,a) < 0.001 && distanceM(w.a,b) < 0.001)));
+        if (match >= 0) { created.push(...unmatched.splice(match, 1)); continue; }
         created.push({
           id: uid('w'),
           level_id: lvl.id,
@@ -958,6 +1029,9 @@
         });
       }
     }
+    const count = unmatched.reduce((n,w) => n + w.openings.length, 0);
+    if (count && !window.confirm(`Replacing these exterior walls removes ${count} openings. Continue?`)) return;
+    pushUndo();
     draft.walls = [...kept, ...created];
   }
 
@@ -1026,8 +1100,12 @@
   function updateWallLength(wall: Wall, rawVal: string) {
     const num = Number(rawVal);
     if (!Number.isFinite(num) || num < 0.01) return;
-    pushUndo();
     const resized = resizeWallToLength(wall, num);
+    if (resized.openings.length !== wall.openings.length) {
+      saveError = 'Move or remove the affected openings before shortening this wall.';
+      return;
+    }
+    pushUndo();
     draft.walls = draft.walls.map(w => w.id === wall.id ? resized : w);
   }
 
@@ -1140,6 +1218,12 @@
       ceiling_height_m: bId ? 2.4 : null,
       path_prefix: prefix.length ? prefix : [slugifySegment(name)],
     };
+    if (copyCurrent && activeLevel && bId && activeLevel.building_id === bId) {
+      draft = copyStory($state.snapshot(draft), activeLevel.id, lvl, uid);
+      activeLevelId = lId;
+      showAddLevel = false;
+      return;
+    }
     draft.levels = [...draft.levels, lvl];
     const bld = bId ? draft.buildings.find(b => b.id === bId) : null;
     if (bld && bld.footprint.length >= 3) {
@@ -1163,17 +1247,22 @@
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     if (!file) return;
-    if (blueprintUrl) URL.revokeObjectURL(blueprintUrl);
-    const url = URL.createObjectURL(file);
+    const key = traceKey;
+    const reader = new FileReader();
     const img = new Image();
+    img.onerror = () => { saveError = 'Invalid blueprint image.'; };
     img.onload = () => {
+      if (key !== traceKey) return;
+      traceLocked = false;
+      blueprintRotation = 0;
       blueprintNatSize = { w: img.naturalWidth || 1000, h: img.naturalHeight || 700 };
       const targetW = activeBuilding ? buildingBounds(activeBuilding).width : draft.site.width_m;
       blueprintScale = targetW / blueprintNatSize.w;
       blueprintOffset = [0, 0];
-      blueprintUrl = url;
+      blueprintUrl = img.src;
     };
-    img.src = url;
+    reader.onload = () => { img.src = String(reader.result); };
+    reader.readAsDataURL(file);
   }
 
   function applyCalibration() {
@@ -1187,7 +1276,7 @@
     }
   }
 
-  async function handleSave() {
+  async function handleSave(publish = false) {
     saveError = '';
     if (validationErrors.length > 0) {
       saveError = validationErrors[0];
@@ -1195,9 +1284,10 @@
     }
     saving = true;
     try {
-      await onSave(structuredClone($state.snapshot(draft)));
-      dirty = false;
-      savedFlash = true;
+      const snapshot = $state.snapshot(draft);
+      await onSave(snapshot, publish);
+      dirty = JSON.stringify(snapshot) !== JSON.stringify(draft);
+      savedFlash = !dirty;
       if (savedFlashTimer) clearTimeout(savedFlashTimer);
       savedFlashTimer = setTimeout(() => { savedFlash = false; }, 2800);
     } catch (err) {
@@ -1264,7 +1354,7 @@
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('beforeunload', onBeforeUnload);
       if (savedFlashTimer) clearTimeout(savedFlashTimer);
-      if (blueprintUrl) URL.revokeObjectURL(blueprintUrl);
+
     };
   });
 </script>
@@ -1282,6 +1372,7 @@
         {/each}
       </select>
       <button type="button" class="light fp-btn-sm" onclick={() => { showAddBuilding = !showAddBuilding; showAddLevel = false; }}>+ Building</button>
+      <button type="button" class="light fp-btn-sm" onclick={detectRooms}>Detect rooms</button>
       <button type="button" class="light fp-btn-sm" onclick={openAddLevel}>+ Story</button>
     </div>
 
@@ -1308,14 +1399,14 @@
         <label class="fp-inline-ctl" title={`Ghost ${belowLevel.name} underneath for alignment`}><input type="checkbox" bind:checked={showOnionSkin} /> Below floor</label>
       {/if}
       <div class="fp-divider"></div>
-      <button type="button" class="light fp-btn-sm" onclick={undo} disabled={!undoStack.length} title="Undo (Ctrl+Z)">↶ Undo</button>
-      <button type="button" class="light fp-btn-sm" onclick={redo} disabled={!redoStack.length} title="Redo (Ctrl+Shift+Z)">↷ Redo</button>
+      <button type="button" class="light fp-btn-sm" onclick={undo} disabled={!canUndo} title="Undo (Ctrl+Z)">↶ Undo</button>
+      <button type="button" class="light fp-btn-sm" onclick={redo} disabled={!canRedo} title="Redo (Ctrl+Shift+Z)">↷ Redo</button>
       <button type="button" class="light fp-btn-sm" onclick={fitLevel}>Fit</button>
     </div>
 
     <div class="fp-editor-top-right">
       {#if savedFlash}
-        <span class="tag status-ok">Saved{currentRevision ? ` · r${currentRevision}` : ''}</span>
+        <span class="tag status-ok">Saved</span>
       {:else if validationErrors.length > 0}
         <span class="tag status-error" title={validationErrors.join('\n')}>{validationErrors.length} issue{validationErrors.length === 1 ? '' : 's'}</span>
       {:else}
@@ -1324,9 +1415,10 @@
       {#if onDeletePlan}
         <button type="button" class="danger fp-btn-sm" onclick={onDeletePlan} disabled={saving}>Delete plan</button>
       {/if}
+      <button type="button" class="primary fp-btn-sm" onclick={() => handleSave(true)} disabled={saving || validationErrors.length > 0}>Publish</button>
       <button type="button" class="light fp-btn-sm" onclick={handleExit} disabled={saving}>Exit editor</button>
-      <button type="button" class="primary fp-btn-sm" onclick={handleSave} disabled={saving || validationErrors.length > 0} title="Save progress without exiting (Ctrl+S)">
-        {saving ? 'Saving…' : dirty ? 'Save*' : 'Save'}
+      <button type="button" class="primary fp-btn-sm" onclick={() => handleSave()} disabled={saving || validationErrors.length > 0} title="Save progress without exiting (Ctrl+S)">
+        {saving ? 'Saving…' : dirty ? 'Save draft*' : 'Save draft'}
       </button>
     </div>
   </header>
@@ -1350,6 +1442,9 @@
     <div class="fp-quick-popover">
       <div class="fp-quick-popover-row">
         <strong>New story / level</strong>
+        {#if newLevelBuildingId && activeLevel?.building_id === newLevelBuildingId}
+          <label><input type="checkbox" bind:checked={copyCurrent} /> Copy geometry from {activeLevel.name}</label>
+        {/if}
         <label>Building
           <select value={newLevelBuildingId} onchange={e => { newLevelBuildingId = e.currentTarget.value; suggestStoryDefaults(newLevelBuildingId); }}>
             <option value="">Outdoor / Site</option>
@@ -1446,9 +1541,14 @@
         <span class="fp-tool-heading">Blueprint trace</span>
         <label class="fp-upload-btn">
           Load image
-          <input type="file" accept="image/*" onchange={handleBlueprintUpload} hidden />
+          <input type="file" accept="image/*" disabled={traceLocked} onchange={handleBlueprintUpload} hidden />
         </label>
         {#if blueprintUrl}
+          <label><input type="checkbox" bind:checked={traceLocked} /> Lock trace</label>
+          <fieldset disabled={traceLocked}>
+          <label>Rotation °<input type="number" bind:value={blueprintRotation} /></label>
+          <label>X (m)<input type="number" step="0.01" bind:value={blueprintOffset[0]} /></label>
+          <label>Y (m)<input type="number" step="0.01" bind:value={blueprintOffset[1]} /></label>
           <label class="fp-tool-tip">
             Opacity ({Math.round(blueprintOpacity * 100)}%)
             <input type="range" min="0.05" max="0.85" step="0.05" bind:value={blueprintOpacity} />
@@ -1470,7 +1570,9 @@
               <button type="button" class="primary fp-btn-sm" onclick={applyCalibration}>Apply scale</button>
             {/if}
           {/if}
-          <button type="button" class="text-button danger-link" onclick={() => { blueprintUrl = null; calPoints = []; }}>Remove trace</button>
+          <button class="light fp-btn-sm" onclick={saveTrace}>Keep on this browser</button>
+          <button type="button" class="text-button danger-link" onclick={() => { localStorage.removeItem(traceKey); blueprintUrl = null; calPoints = []; }}>Remove trace</button>
+          </fieldset>
         {/if}
       </div>
     </aside>
@@ -1514,6 +1616,7 @@
         {#if blueprintUrl}
           <image
             href={blueprintUrl}
+            transform={`rotate(${blueprintRotation} ${blueprintOffset[0]} ${blueprintOffset[1]})`}
             x={blueprintOffset[0]}
             y={blueprintOffset[1]}
             width={blueprintNatSize.w * blueprintScale}
@@ -2052,6 +2155,15 @@
 
     <!-- Right Inspector Panel -->
     <aside class="fp-inspector">
+      {#key activeLevelId}
+        <FixtureGroup fixtures={levelFixtures} apply={(items,copy) => {
+          pushUndo();
+          const changes = new Map(items.map(f => [f.id,f]));
+          draft.fixtures = copy
+            ? [...draft.fixtures,...items.map(f => ({...f,id:uid('f')}))]
+            : draft.fixtures.map(f => changes.get(f.id) ?? f);
+        }} />
+      {/key}
       {#if selectedWall}
         {@const wLen = distanceM(selectedWall.a, selectedWall.b)}
         <div class="fp-insp-head">
@@ -2064,6 +2176,25 @@
         <div class="fp-inline-row">
           <button type="button" class="light fp-btn-xs" onclick={() => splitWallAtMidpoint(selectedWall)} disabled={wLen < 0.04}>Split wall in half</button>
         </div>
+        <label>
+          Wall material
+          <input type="text" maxlength="64" value={selectedWall.material ?? ''} placeholder="Wood, concrete, glass…" onchange={e => {
+            if (!selectedWall) return;
+            pushUndo();
+            selectedWall.material = e.currentTarget.value.trim() || null;
+          }} />
+        </label>
+        <label>
+          Parallel offset (m)
+          <input type="number" bind:value={offsetM} step="0.01" />
+        </label>
+        <button class="light fp-btn-sm" disabled={!offsetM || !wLen} onclick={() => {
+          if (!selectedWall) return;
+          pushUndo();
+          const added = parallelWall(selectedWall, offsetM, uid('w'));
+          draft.walls.push(added);
+          selection = {type:'wall',id:added.id};
+        }}>Add parallel wall</button>
         <label>
           Exact length (m)
           <input
@@ -2103,11 +2234,11 @@
         <div class="fp-grid-2">
           <label>
             Thickness (m)
-            <input type="number" step="0.01" min="0.01" max="2" bind:value={selectedWall.thickness_m} oninput={() => { draft.walls = [...draft.walls]; dirty = true; }} />
+            <input type="number" step="0.01" min="0.01" max="2" bind:value={selectedWall.thickness_m} oninput={() => { pushUndo(); draft.walls = [...draft.walls]; dirty = true; }} />
           </label>
           <label>
             Kind
-            <select bind:value={selectedWall.kind} onchange={() => { draft.walls = [...draft.walls]; dirty = true; }}>
+            <select bind:value={selectedWall.kind} onchange={() => { pushUndo(); draft.walls = [...draft.walls]; dirty = true; }}>
               <option value="exterior">Exterior</option>
               <option value="interior">Interior</option>
               <option value="fence">Fence</option>
@@ -2136,15 +2267,15 @@
             </div>
             <div class="fp-grid-2">
               <label>Offset (m)
-                <input type="number" step="0.01" min="0" bind:value={op.offset_m} oninput={() => { draft.walls = [...draft.walls]; dirty = true; }} />
+                <input type="number" step="0.01" min="0" bind:value={op.offset_m} oninput={() => { pushUndo(); draft.walls = [...draft.walls]; dirty = true; }} />
               </label>
               <label>Width (m)
-                <input type="number" step="0.01" min="0.01" bind:value={op.width_m} oninput={() => { draft.walls = [...draft.walls]; dirty = true; }} />
+                <input type="number" step="0.01" min="0.01" bind:value={op.width_m} oninput={() => { pushUndo(); draft.walls = [...draft.walls]; dirty = true; }} />
               </label>
             </div>
             {#if op.kind === 'door'}
               <label>Swing
-                <select bind:value={op.swing} onchange={() => { draft.walls = [...draft.walls]; dirty = true; }}>
+                <select bind:value={op.swing} onchange={() => { pushUndo(); draft.walls = [...draft.walls]; dirty = true; }}>
                   {#each SWINGS as sw}<option value={sw}>{sw}</option>{/each}
                 </select>
               </label>
@@ -2167,13 +2298,13 @@
         <div class="fp-path-preview mono">{resolved?.dotted ?? selectedZone.slug}</div>
         <label>
           Display name
-          <input type="text" bind:value={selectedZone.name} oninput={() => { draft.zones = [...draft.zones]; dirty = true; }} />
+          <input type="text" bind:value={selectedZone.name} oninput={() => { pushUndo(); draft.zones = [...draft.zones]; dirty = true; }} />
         </label>
         <label>
           Location slug (unique in sibling level)
           <div class="fp-inline-row">
-            <input type="text" class="mono" bind:value={selectedZone.slug} oninput={() => { draft.zones = [...draft.zones]; dirty = true; }} />
-            <button type="button" class="light fp-btn-sm" onclick={() => { selectedZone.slug = slugifySegment(selectedZone.name); draft.zones = [...draft.zones]; dirty = true; }}>Auto</button>
+            <input type="text" class="mono" bind:value={selectedZone.slug} oninput={() => { pushUndo(); draft.zones = [...draft.zones]; dirty = true; }} />
+            <button type="button" class="light fp-btn-sm" onclick={() => { pushUndo(); selectedZone.slug = slugifySegment(selectedZone.name); draft.zones = [...draft.zones]; dirty = true; }}>Auto</button>
           </div>
         </label>
         <label>
@@ -2191,7 +2322,7 @@
         </label>
         <label>
           Kind
-          <select bind:value={selectedZone.kind} onchange={() => { draft.zones = [...draft.zones]; dirty = true; }}>
+          <select bind:value={selectedZone.kind} onchange={() => { pushUndo(); draft.zones = [...draft.zones]; dirty = true; }}>
             {#each ZONE_KINDS as zk}<option value={zk}>{zk}</option>{/each}
           </select>
         </label>
@@ -2226,10 +2357,10 @@
           </div>
         </div>
         <label>Label
-          <input type="text" bind:value={selectedFixture.label} oninput={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }} />
+          <input type="text" bind:value={selectedFixture.label} oninput={() => { pushUndo(); draft.fixtures = [...draft.fixtures]; dirty = true; }} />
         </label>
         <label>Kind
-          <select bind:value={selectedFixture.kind} onchange={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }}>
+          <select bind:value={selectedFixture.kind} onchange={() => { pushUndo(); draft.fixtures = [...draft.fixtures]; dirty = true; }}>
             {#each FIXTURE_GROUPS as group (group.label)}
               <optgroup label={group.label}>
                 {#each group.items as item (item.kind)}
@@ -2240,20 +2371,21 @@
           </select>
         </label>
         <div class="fp-grid-2">
-          <label>X (m)<input type="number" step="0.01" bind:value={selectedFixture.x_m} oninput={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }} /></label>
-          <label>Y (m)<input type="number" step="0.01" bind:value={selectedFixture.y_m} oninput={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }} /></label>
-          <label>Width (m)<input type="number" step="0.01" min="0.01" bind:value={selectedFixture.width_m} oninput={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }} /></label>
-          <label>Height (m)<input type="number" step="0.01" min="0.01" bind:value={selectedFixture.height_m} oninput={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }} /></label>
+          <label>X (m)<input type="number" step="0.01" bind:value={selectedFixture.x_m} oninput={() => { pushUndo(); draft.fixtures = [...draft.fixtures]; dirty = true; }} /></label>
+          <label>Y (m)<input type="number" step="0.01" bind:value={selectedFixture.y_m} oninput={() => { pushUndo(); draft.fixtures = [...draft.fixtures]; dirty = true; }} /></label>
+          <label>Width (m)<input type="number" step="0.01" min="0.01" bind:value={selectedFixture.width_m} oninput={() => { pushUndo(); draft.fixtures = [...draft.fixtures]; dirty = true; }} /></label>
+          <label>Height (m)<input type="number" step="0.01" min="0.01" bind:value={selectedFixture.height_m} oninput={() => { pushUndo(); draft.fixtures = [...draft.fixtures]; dirty = true; }} /></label>
         </div>
         <label>Rotation (°)
           <div class="fp-inline-row">
-            <input type="number" step="15" bind:value={selectedFixture.rotation_deg} oninput={() => { draft.fixtures = [...draft.fixtures]; dirty = true; }} />
+            <input type="number" step="15" bind:value={selectedFixture.rotation_deg} oninput={() => { pushUndo(); draft.fixtures = [...draft.fixtures]; dirty = true; }} />
             <button type="button" class="light fp-btn-sm" onclick={() => rotateSelectedFixture(90)} title="Rotate 90° (R)">↻ 90°</button>
           </div>
         </label>
         {#if selectedFixture.kind === 'stairs'}
           <label>Connects to level
             <select value={selectedFixture.connects_level_id ?? ''} onchange={e => {
+              pushUndo();
               selectedFixture.connects_level_id = e.currentTarget.value || null;
               draft.fixtures = [...draft.fixtures];
               dirty = true;
@@ -2273,14 +2405,14 @@
           <button type="button" class="danger fp-btn-xs" onclick={() => deleteBuilding(selectedBuilding.id)}>Delete</button>
         </div>
         <label>Name
-          <input type="text" bind:value={selectedBuilding.name} oninput={() => { draft.buildings = [...draft.buildings]; dirty = true; }} />
+          <input type="text" bind:value={selectedBuilding.name} oninput={() => { pushUndo(); draft.buildings = [...draft.buildings]; dirty = true; }} />
         </label>
         <div class="fp-grid-2">
           <label>Site X (m)
-            <input type="number" step="0.01" bind:value={selectedBuilding.origin_m[0]} oninput={() => { draft.buildings = [...draft.buildings]; dirty = true; }} />
+            <input type="number" step="0.01" bind:value={selectedBuilding.origin_m[0]} oninput={() => { pushUndo(); draft.buildings = [...draft.buildings]; dirty = true; }} />
           </label>
           <label>Site Y (m)
-            <input type="number" step="0.01" bind:value={selectedBuilding.origin_m[1]} oninput={() => { draft.buildings = [...draft.buildings]; dirty = true; }} />
+            <input type="number" step="0.01" bind:value={selectedBuilding.origin_m[1]} oninput={() => { pushUndo(); draft.buildings = [...draft.buildings]; dirty = true; }} />
           </label>
           {#if isAxisAlignedRect(selectedBuilding.footprint)}
             <label>Footprint W (m)
@@ -2292,7 +2424,7 @@
           {/if}
         </div>
         <label>Rotation (°)
-          <input type="number" step="5" bind:value={selectedBuilding.rotation_deg} oninput={() => { draft.buildings = [...draft.buildings]; dirty = true; }} />
+          <input type="number" step="5" bind:value={selectedBuilding.rotation_deg} oninput={() => { pushUndo(); draft.buildings = [...draft.buildings]; dirty = true; }} />
         </label>
 
         <h5>Footprint shape ({selectedBuilding.footprint.length} corners · {polygonAreaM2(selectedBuilding.footprint).toFixed(1)} m²)</h5>
@@ -2379,7 +2511,7 @@
             </div>
           {/if}
           <label>Level name
-            <input type="text" bind:value={activeLevel.name} oninput={() => { draft.levels = [...draft.levels]; dirty = true; }} />
+            <input type="text" bind:value={activeLevel.name} oninput={() => { pushUndo(); draft.levels = [...draft.levels]; dirty = true; }} />
           </label>
           {#if activeLevel.building_id}
             <label>Floor
@@ -2395,8 +2527,15 @@
             </label>
             <p class="muted fp-hint">1st floor = ground level, 2nd floor = one above.</p>
           {/if}
+          <label>Ceiling height (m)
+            <input type="number" step="0.01" min="0.01" max="50" value={activeLevel.ceiling_height_m ?? ''} onchange={e => {
+              if (!activeLevel) return;
+              pushUndo();
+              activeLevel.ceiling_height_m = e.currentTarget.value ? Number(e.currentTarget.value) : null;
+            }} />
+          </label>
           <label>Elevation (m)
-            <input type="number" step="0.01" bind:value={activeLevel.elevation_m} oninput={() => { draft.levels = [...draft.levels]; dirty = true; }} />
+            <input type="number" step="0.01" bind:value={activeLevel.elevation_m} oninput={() => { pushUndo(); draft.levels = [...draft.levels]; dirty = true; }} />
           </label>
           <label>Path prefix (dot-separated)
             <input
@@ -2428,12 +2567,12 @@
 
         <h5>Property lot</h5>
         <label>Plan name
-          <input type="text" bind:value={draft.name} oninput={() => { dirty = true; }} />
+          <input type="text" bind:value={draft.name} oninput={() => { pushUndo(); dirty = true; }} />
         </label>
         <div class="fp-grid-3">
-          <label>W (m)<input type="number" step="0.01" min="0.01" bind:value={draft.site.width_m} oninput={() => { dirty = true; }} /></label>
-          <label>H (m)<input type="number" step="0.01" min="0.01" bind:value={draft.site.height_m} oninput={() => { dirty = true; }} /></label>
-          <label>North °<input type="number" step="5" bind:value={draft.site.north_deg} oninput={() => { dirty = true; }} /></label>
+          <label>W (m)<input type="number" step="0.01" min="0.01" bind:value={draft.site.width_m} oninput={() => { pushUndo(); dirty = true; }} /></label>
+          <label>H (m)<input type="number" step="0.01" min="0.01" bind:value={draft.site.height_m} oninput={() => { pushUndo(); dirty = true; }} /></label>
+          <label>North °<input type="number" step="5" bind:value={draft.site.north_deg} oninput={() => { pushUndo(); dirty = true; }} /></label>
         </div>
 
         {#if validationErrors.length > 0}

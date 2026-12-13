@@ -4,9 +4,9 @@ import math
 import re
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, FiniteFloat
 
-Point2D = tuple[float, float]
+Point2D = tuple[FiniteFloat, FiniteFloat]
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 PLAN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
@@ -83,6 +83,7 @@ class Opening(BaseModel):
 
 
 class Wall(BaseModel):
+    material: str | None = Field(default=None, max_length=64)
     id: str = Field(min_length=1, max_length=120)
     level_id: str = Field(min_length=1, max_length=120)
     a: Point2D
@@ -120,8 +121,8 @@ class Fixture(BaseModel):
         "car", "tree", "grill", "pool",
     ]
     label: str = Field(default="", max_length=120)
-    x_m: float
-    y_m: float
+    x_m: FiniteFloat
+    y_m: FiniteFloat
     width_m: float = Field(gt=0, le=100)
     height_m: float = Field(gt=0, le=100)
     rotation_deg: float = Field(default=0.0, ge=-360, le=360)
@@ -161,6 +162,17 @@ class RevisionSummary(BaseModel):
     updated_by: str
 
 
+def check_polygon(points: list[Point2D], label: str):
+    def cross(a, b, c):
+        return (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])
+
+    edges = list(zip(points, points[1:] + points[:1]))
+    for i, (a,b) in enumerate(edges):
+        for c,d in edges[i+2:]:
+            if cross(a,b,c)*cross(a,b,d) < 0 and cross(c,d,a)*cross(c,d,b) < 0:
+                raise ValueError(f"{label} intersects itself")
+
+
 def validate_plan(plan: SitePlan) -> SitePlan:
     buildings: dict[str, Building] = {}
     for bld in plan.buildings:
@@ -168,6 +180,7 @@ def validate_plan(plan: SitePlan) -> SitePlan:
             raise ValueError(f"Duplicate building ID {bld.id}")
         if _polygon_area(bld.footprint) <= 1e-6:
             raise ValueError(f"Building {bld.name} footprint must have non-zero area")
+        check_polygon(bld.footprint, bld.name)
         buildings[bld.id] = bld
 
     levels: dict[str, Level] = {}
@@ -178,6 +191,11 @@ def validate_plan(plan: SitePlan) -> SitePlan:
             raise ValueError(f"Level {lvl.id} references unknown building {lvl.building_id}")
         if lvl.footprint is not None and _polygon_area(lvl.footprint) <= 1e-6:
             raise ValueError(f"Level {lvl.name} footprint must have non-zero area")
+        if lvl.footprint:
+            check_polygon(lvl.footprint, lvl.name)
+        if any(other.building_id == lvl.building_id and
+               (lvl.building_id is None or other.ordinal == lvl.ordinal) for other in levels.values()):
+            raise ValueError("Only one outdoor level and one level per building floor are supported")
         validate_segments(lvl.path_prefix, allow_empty=True)
         levels[lvl.id] = lvl
 
@@ -192,7 +210,11 @@ def validate_plan(plan: SitePlan) -> SitePlan:
         if length <= 1e-4:
             raise ValueError(f"Wall {wall.id} must have non-zero length")
         opening_ids: set[str] = set()
-        for op in wall.openings:
+        end = 0.0
+        for op in sorted(wall.openings, key=lambda item: item.offset_m):
+            if op.offset_m < end - 0.001:
+                raise ValueError(f"Overlapping openings on wall {wall.id}")
+            end = op.offset_m + op.width_m
             if op.id in opening_ids:
                 raise ValueError(f"Duplicate opening ID {op.id} on wall {wall.id}")
             opening_ids.add(op.id)
@@ -208,6 +230,9 @@ def validate_plan(plan: SitePlan) -> SitePlan:
         validate_segment(zone.slug)
         if _polygon_area(zone.polygon) <= 1e-6:
             raise ValueError(f"Zone {zone.name} polygon must have non-zero area")
+        check_polygon(zone.polygon, zone.name)
+        if zone.color and not re.fullmatch(r"#[0-9a-fA-F]{3,4}|#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?|[a-zA-Z]+|rgba?[(][0-9., %]+[)]", zone.color):
+            raise ValueError(f"Invalid color for {zone.name}")
         zones_by_id[zone.id] = zone
 
     resolved_paths: dict[str, str] = {}

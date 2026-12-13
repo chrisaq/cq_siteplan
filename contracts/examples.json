@@ -1,0 +1,508 @@
+[
+  {
+    "name": "centimetre and sofa",
+    "valid": true,
+    "plan": {
+      "format": "siteplan",
+      "version": 1,
+      "unit": "m",
+      "name": "My Property",
+      "site": {
+        "width_m": 26,
+        "height_m": 20,
+        "north_deg": 0,
+        "grid_m": 0.5
+      },
+      "buildings": [
+        {
+          "id": "bld:house",
+          "name": "House",
+          "origin_m": [
+            4,
+            4
+          ],
+          "rotation_deg": 0,
+          "footprint": [
+            [
+              0,
+              0
+            ],
+            [
+              10,
+              0
+            ],
+            [
+              10,
+              8
+            ],
+            [
+              0,
+              8
+            ]
+          ]
+        }
+      ],
+      "levels": [
+        {
+          "id": "lvl:site",
+          "building_id": null,
+          "name": "Outside & Garden",
+          "ordinal": 0,
+          "elevation_m": 0,
+          "ceiling_height_m": null,
+          "path_prefix": []
+        },
+        {
+          "id": "lvl:house-0",
+          "building_id": "bld:house",
+          "name": "1st Floor",
+          "ordinal": 0,
+          "elevation_m": 0,
+          "ceiling_height_m": 2.4,
+          "path_prefix": [
+            "House",
+            "1st"
+          ]
+        }
+      ],
+      "walls": [
+        {
+          "id": "w-h0-n",
+          "level_id": "lvl:house-0",
+          "a": [
+            0,
+            0
+          ],
+          "b": [
+            10,
+            0
+          ],
+          "thickness_m": 0.01,
+          "kind": "exterior",
+          "openings": []
+        },
+        {
+          "id": "w-h0-e",
+          "level_id": "lvl:house-0",
+          "a": [
+            10,
+            0
+          ],
+          "b": [
+            10,
+            8
+          ],
+          "thickness_m": 0.24,
+          "kind": "exterior",
+          "openings": []
+        },
+        {
+          "id": "w-h0-s",
+          "level_id": "lvl:house-0",
+          "a": [
+            10,
+            8
+          ],
+          "b": [
+            0,
+            8
+          ],
+          "thickness_m": 0.24,
+          "kind": "exterior",
+          "openings": []
+        },
+        {
+          "id": "w-h0-w",
+          "level_id": "lvl:house-0",
+          "a": [
+            0,
+            8
+          ],
+          "b": [
+            0,
+            0
+          ],
+          "thickness_m": 0.24,
+          "kind": "exterior",
+          "openings": []
+        }
+      ],
+      "zones": [
+        {
+          "id": "z-garden",
+          "level_id": "lvl:site",
+          "parent_id": null,
+          "slug": "Garden",
+          "name": "Garden",
+          "kind": "lawn",
+          "polygon": [
+            [
+              0,
+              0
+            ],
+            [
+              26,
+              0
+            ],
+            [
+              26,
+              20
+            ],
+            [
+              0,
+              20
+            ]
+          ]
+        }
+      ],
+      "fixtures": [
+        {
+          "id": "seat",
+          "level_id": "lvl:house-0",
+          "kind": "sofa",
+          "label": "",
+          "x_m": 1,
+          "y_m": 1,
+          "width_m": 2,
+          "height_m": 1,
+          "rotation_deg": 0
+        }
+      ]
+    }
+  },
+  {
+    "name": "duplicate id",
+    "valid": false,
+    "plan": {
+      "format": "siteplan",
+      "version": 1,
+      "unit": "m",
+      "name": "My Property",
+      "site": {
+        "width_m": 26,
+        "height_m": 20,
+        "north_deg": 0,
+        "grid_m": 0.5
+      },
+      "buildings": [
+        {
+          "id": "bld:house",
+          "name": "House",
+          "origin_m": [
+            4,
+            4
+          ],
+          "rotation_deg": 0,
+          "footprint": [
+            [
+              0,
+              0
+            ],
+            [
+              10,
+              0
+            ],
+            [
+              10,
+              8
+            ],
+            [
+              0,
+              8
+            ]
+          ]
+        }
+      ],
+      "levels": [
+        {
+          "id": "lvl:site",
+          "building_id": null,
+          "name": "Outside & Garden",
+          "ordinal": 0,
+          "elevation_m": 0,
+          "ceiling_height_m": null,
+          "path_prefix": []
+        },
+        {
+          "id": "lvl:house-0",
+          "building_id": "bld:house",
+          "name": "1st Floor",
+          "ordinal": 0,
+          "elevation_m": 0,
+          "ceiling_height_m": 2.4,
+          "path_prefix": [
+            "House",
+            "1st"
+          ]
+        }
+      ],
+      "walls": [
+        {
+          "id": "w-h0-n",
+          "level_id": "lvl:house-0",
+          "a": [
+            0,
+            0
+          ],
+          "b": [
+            10,
+            0
+          ],
+          "thickness_m": 0.01,
+          "kind": "exterior",
+          "openings": []
+        },
+        {
+          "id": "w-h0-e",
+          "level_id": "lvl:house-0",
+          "a": [
+            10,
+            0
+          ],
+          "b": [
+            10,
+            8
+          ],
+          "thickness_m": 0.24,
+          "kind": "exterior",
+          "openings": []
+        },
+        {
+          "id": "w-h0-s",
+          "level_id": "lvl:house-0",
+          "a": [
+            10,
+            8
+          ],
+          "b": [
+            0,
+            8
+          ],
+          "thickness_m": 0.24,
+          "kind": "exterior",
+          "openings": []
+        },
+        {
+          "id": "w-h0-w",
+          "level_id": "lvl:house-0",
+          "a": [
+            0,
+            8
+          ],
+          "b": [
+            0,
+            0
+          ],
+          "thickness_m": 0.24,
+          "kind": "exterior",
+          "openings": []
+        },
+        {
+          "id": "w-h0-n",
+          "level_id": "lvl:house-0",
+          "a": [
+            0,
+            0
+          ],
+          "b": [
+            10,
+            0
+          ],
+          "thickness_m": 0.01,
+          "kind": "exterior",
+          "openings": []
+        }
+      ],
+      "zones": [
+        {
+          "id": "z-garden",
+          "level_id": "lvl:site",
+          "parent_id": null,
+          "slug": "Garden",
+          "name": "Garden",
+          "kind": "lawn",
+          "polygon": [
+            [
+              0,
+              0
+            ],
+            [
+              26,
+              0
+            ],
+            [
+              26,
+              20
+            ],
+            [
+              0,
+              20
+            ]
+          ]
+        }
+      ],
+      "fixtures": [
+        {
+          "id": "seat",
+          "level_id": "lvl:house-0",
+          "kind": "sofa",
+          "label": "",
+          "x_m": 1,
+          "y_m": 1,
+          "width_m": 2,
+          "height_m": 1,
+          "rotation_deg": 0
+        }
+      ]
+    }
+  },
+  {
+    "name": "missing level",
+    "valid": false,
+    "plan": {
+      "format": "siteplan",
+      "version": 1,
+      "unit": "m",
+      "name": "My Property",
+      "site": {
+        "width_m": 26,
+        "height_m": 20,
+        "north_deg": 0,
+        "grid_m": 0.5
+      },
+      "buildings": [
+        {
+          "id": "bld:house",
+          "name": "House",
+          "origin_m": [
+            4,
+            4
+          ],
+          "rotation_deg": 0,
+          "footprint": [
+            [
+              0,
+              0
+            ],
+            [
+              10,
+              0
+            ],
+            [
+              10,
+              8
+            ],
+            [
+              0,
+              8
+            ]
+          ]
+        }
+      ],
+      "levels": [],
+      "walls": [
+        {
+          "id": "w-h0-n",
+          "level_id": "lvl:house-0",
+          "a": [
+            0,
+            0
+          ],
+          "b": [
+            10,
+            0
+          ],
+          "thickness_m": 0.01,
+          "kind": "exterior",
+          "openings": []
+        },
+        {
+          "id": "w-h0-e",
+          "level_id": "lvl:house-0",
+          "a": [
+            10,
+            0
+          ],
+          "b": [
+            10,
+            8
+          ],
+          "thickness_m": 0.24,
+          "kind": "exterior",
+          "openings": []
+        },
+        {
+          "id": "w-h0-s",
+          "level_id": "lvl:house-0",
+          "a": [
+            10,
+            8
+          ],
+          "b": [
+            0,
+            8
+          ],
+          "thickness_m": 0.24,
+          "kind": "exterior",
+          "openings": []
+        },
+        {
+          "id": "w-h0-w",
+          "level_id": "lvl:house-0",
+          "a": [
+            0,
+            8
+          ],
+          "b": [
+            0,
+            0
+          ],
+          "thickness_m": 0.24,
+          "kind": "exterior",
+          "openings": []
+        }
+      ],
+      "zones": [
+        {
+          "id": "z-garden",
+          "level_id": "lvl:site",
+          "parent_id": null,
+          "slug": "Garden",
+          "name": "Garden",
+          "kind": "lawn",
+          "polygon": [
+            [
+              0,
+              0
+            ],
+            [
+              26,
+              0
+            ],
+            [
+              26,
+              20
+            ],
+            [
+              0,
+              20
+            ]
+          ]
+        }
+      ],
+      "fixtures": [
+        {
+          "id": "seat",
+          "level_id": "lvl:house-0",
+          "kind": "sofa",
+          "label": "",
+          "x_m": 1,
+          "y_m": 1,
+          "width_m": 2,
+          "height_m": 1,
+          "rotation_deg": 0
+        }
+      ]
+    }
+  }
+]

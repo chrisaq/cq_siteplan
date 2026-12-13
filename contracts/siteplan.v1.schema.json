@@ -1,0 +1,638 @@
+{
+  "$defs": {
+    "Building": {
+      "properties": {
+        "footprint": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "type": "array"
+          },
+          "maxItems": 256,
+          "minItems": 3,
+          "title": "Footprint",
+          "type": "array"
+        },
+        "id": {
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 160,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "origin_m": {
+          "default": [
+            0.0,
+            0.0
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Origin M",
+          "type": "array"
+        },
+        "rotation_deg": {
+          "default": 0.0,
+          "maximum": 360,
+          "minimum": -360,
+          "title": "Rotation Deg",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "footprint"
+      ],
+      "title": "Building",
+      "type": "object"
+    },
+    "Fixture": {
+      "properties": {
+        "connects_level_id": {
+          "anyOf": [
+            {
+              "maxLength": 120,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Connects Level Id"
+        },
+        "height_m": {
+          "exclusiveMinimum": 0,
+          "maximum": 100,
+          "title": "Height M",
+          "type": "number"
+        },
+        "id": {
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "stairs",
+            "fireplace",
+            "pillar",
+            "sofa",
+            "armchair",
+            "tv",
+            "table",
+            "bed",
+            "wardrobe",
+            "counter",
+            "stove",
+            "sink",
+            "fridge",
+            "dishwasher",
+            "washer",
+            "toilet",
+            "shower",
+            "bathtub",
+            "vanity",
+            "desk",
+            "shelf",
+            "cabinet",
+            "rack",
+            "panel",
+            "heater",
+            "charger",
+            "car",
+            "tree",
+            "grill",
+            "pool"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "label": {
+          "default": "",
+          "maxLength": 120,
+          "title": "Label",
+          "type": "string"
+        },
+        "level_id": {
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Level Id",
+          "type": "string"
+        },
+        "rotation_deg": {
+          "default": 0.0,
+          "maximum": 360,
+          "minimum": -360,
+          "title": "Rotation Deg",
+          "type": "number"
+        },
+        "width_m": {
+          "exclusiveMinimum": 0,
+          "maximum": 100,
+          "title": "Width M",
+          "type": "number"
+        },
+        "x_m": {
+          "title": "X M",
+          "type": "number"
+        },
+        "y_m": {
+          "title": "Y M",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "level_id",
+        "kind",
+        "x_m",
+        "y_m",
+        "width_m",
+        "height_m"
+      ],
+      "title": "Fixture",
+      "type": "object"
+    },
+    "Level": {
+      "properties": {
+        "building_id": {
+          "anyOf": [
+            {
+              "maxLength": 120,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Building Id"
+        },
+        "ceiling_height_m": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "maximum": 50,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": 2.4,
+          "title": "Ceiling Height M"
+        },
+        "elevation_m": {
+          "default": 0.0,
+          "maximum": 500,
+          "minimum": -100,
+          "title": "Elevation M",
+          "type": "number"
+        },
+        "footprint": {
+          "anyOf": [
+            {
+              "items": {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ],
+                "type": "array"
+              },
+              "maxItems": 256,
+              "minItems": 3,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Footprint"
+        },
+        "id": {
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 160,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "ordinal": {
+          "default": 0,
+          "maximum": 100,
+          "minimum": -20,
+          "title": "Ordinal",
+          "type": "integer"
+        },
+        "path_prefix": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 16,
+          "title": "Path Prefix",
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "title": "Level",
+      "type": "object"
+    },
+    "Opening": {
+      "properties": {
+        "id": {
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "door",
+            "window",
+            "passage"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "offset_m": {
+          "minimum": 0,
+          "title": "Offset M",
+          "type": "number"
+        },
+        "swing": {
+          "default": "in-left",
+          "enum": [
+            "in-left",
+            "in-right",
+            "out-left",
+            "out-right",
+            "sliding",
+            "none"
+          ],
+          "title": "Swing",
+          "type": "string"
+        },
+        "width_m": {
+          "exclusiveMinimum": 0,
+          "maximum": 50,
+          "title": "Width M",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "offset_m",
+        "width_m"
+      ],
+      "title": "Opening",
+      "type": "object"
+    },
+    "SiteBounds": {
+      "properties": {
+        "grid_m": {
+          "default": 0.5,
+          "exclusiveMinimum": 0,
+          "maximum": 50,
+          "title": "Grid M",
+          "type": "number"
+        },
+        "height_m": {
+          "exclusiveMinimum": 0,
+          "maximum": 5000,
+          "title": "Height M",
+          "type": "number"
+        },
+        "north_deg": {
+          "default": 0.0,
+          "maximum": 360,
+          "minimum": -360,
+          "title": "North Deg",
+          "type": "number"
+        },
+        "width_m": {
+          "exclusiveMinimum": 0,
+          "maximum": 5000,
+          "title": "Width M",
+          "type": "number"
+        }
+      },
+      "required": [
+        "width_m",
+        "height_m"
+      ],
+      "title": "SiteBounds",
+      "type": "object"
+    },
+    "Wall": {
+      "properties": {
+        "a": {
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "A",
+          "type": "array"
+        },
+        "b": {
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "B",
+          "type": "array"
+        },
+        "id": {
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "default": "interior",
+          "enum": [
+            "exterior",
+            "interior",
+            "fence",
+            "retaining"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "level_id": {
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Level Id",
+          "type": "string"
+        },
+        "material": {
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Material"
+        },
+        "openings": {
+          "items": {
+            "$ref": "#/$defs/Opening"
+          },
+          "maxItems": 64,
+          "title": "Openings",
+          "type": "array"
+        },
+        "thickness_m": {
+          "default": 0.14,
+          "maximum": 2.0,
+          "minimum": 0.01,
+          "title": "Thickness M",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "level_id",
+        "a",
+        "b"
+      ],
+      "title": "Wall",
+      "type": "object"
+    },
+    "Zone": {
+      "properties": {
+        "color": {
+          "anyOf": [
+            {
+              "maxLength": 32,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Color"
+        },
+        "id": {
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "default": "custom",
+          "enum": [
+            "living",
+            "bedroom",
+            "kitchen",
+            "bath",
+            "utility",
+            "office",
+            "garage",
+            "hallway",
+            "storage",
+            "furniture",
+            "rack",
+            "lawn",
+            "garden",
+            "patio",
+            "driveway",
+            "deck",
+            "outdoor",
+            "custom"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "level_id": {
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Level Id",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 160,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "parent_id": {
+          "anyOf": [
+            {
+              "maxLength": 120,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parent Id"
+        },
+        "polygon": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "type": "array"
+          },
+          "maxItems": 256,
+          "minItems": 3,
+          "title": "Polygon",
+          "type": "array"
+        },
+        "slug": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Slug",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "level_id",
+        "slug",
+        "name",
+        "polygon"
+      ],
+      "title": "Zone",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "buildings": {
+      "items": {
+        "$ref": "#/$defs/Building"
+      },
+      "maxItems": 100,
+      "title": "Buildings",
+      "type": "array"
+    },
+    "fixtures": {
+      "items": {
+        "$ref": "#/$defs/Fixture"
+      },
+      "maxItems": 2000,
+      "title": "Fixtures",
+      "type": "array"
+    },
+    "format": {
+      "const": "siteplan",
+      "default": "siteplan",
+      "title": "Format",
+      "type": "string"
+    },
+    "levels": {
+      "items": {
+        "$ref": "#/$defs/Level"
+      },
+      "maxItems": 200,
+      "title": "Levels",
+      "type": "array"
+    },
+    "name": {
+      "default": "Property Floor Plan",
+      "maxLength": 160,
+      "minLength": 1,
+      "title": "Name",
+      "type": "string"
+    },
+    "site": {
+      "$ref": "#/$defs/SiteBounds"
+    },
+    "unit": {
+      "const": "m",
+      "default": "m",
+      "title": "Unit",
+      "type": "string"
+    },
+    "version": {
+      "const": 1,
+      "default": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "walls": {
+      "items": {
+        "$ref": "#/$defs/Wall"
+      },
+      "maxItems": 5000,
+      "title": "Walls",
+      "type": "array"
+    },
+    "zones": {
+      "items": {
+        "$ref": "#/$defs/Zone"
+      },
+      "maxItems": 2000,
+      "title": "Zones",
+      "type": "array"
+    }
+  },
+  "required": [
+    "site"
+  ],
+  "title": "SitePlan",
+  "type": "object"
+}
